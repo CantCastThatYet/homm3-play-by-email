@@ -16,6 +16,8 @@ public sealed class RelayEntity
     public required IRelayPeer Owner { get; set; }
     public uint Flags { get; set; }
     public uint Parent { get; set; }
+    /// <summary>The engine's player colour in this seat, from the header of its messages; the relay answers world transfers with it while the seat is away.</summary>
+    public uint Colour { get; set; }
     public string Short { get; set; } = "";
     public string Long { get; set; } = "";
     public byte[] Data { get; set; } = [];
@@ -59,8 +61,6 @@ public sealed class RelaySession
     /// <summary>Set once the host transmits the started world; from then on departures hold their seats.</summary>
     public bool Started { get; set; }
     public RelayJournal? Journal { get; set; }
-    /// <summary>How long a stand-in waits for an away seat's player before ending that seat's turn; null uses the server default.</summary>
-    public int? TurnSeconds { get; set; }
     public uint PlayerCount => (uint)Entities.Values.Count(e => !e.Group);
     public RelaySessionInfo Current => Info with { CurrentPlayers = PlayerCount };
 }
@@ -70,11 +70,11 @@ public sealed class RelaySession
 /// relay's change notifications into the DirectPlay system messages the engine expects.
 /// All state is guarded by one lock; frames are only queued while holding it.
 /// </summary>
-/// <summary>Who a relay client is, from its Hello ticket. Stand-ins are the server's own HotA clients.</summary>
-public sealed record RelayAccount(string Id, string Name, bool StandIn = false);
+/// <summary>Who a relay client is, from its Hello ticket.</summary>
+public sealed record RelayAccount(string Id, string Name);
 
-public sealed record RelaySeatView(uint Id, string Name, string? Account, bool Away, bool StandIn, DateTimeOffset? AwaySince, int Delivered, int Sent);
-public sealed record RelayGameView(Guid Instance, string Name, bool Started, int? TurnSeconds, int LiveClients, IReadOnlyList<RelaySeatView> Seats,
+public sealed record RelaySeatView(uint Id, string Name, string? Account, bool Away, DateTimeOffset? AwaySince, int Delivered, int Sent);
+public sealed record RelayGameView(Guid Instance, string Name, bool Started, int LiveClients, IReadOnlyList<RelaySeatView> Seats,
     uint MaxPlayers = 0, bool Password = false);
 
 public sealed class RelayHub
@@ -123,20 +123,10 @@ public sealed class RelayHub
     public IReadOnlyList<RelayGameView> Games()
     {
         lock (gate)
-            return sessions.Select(s => new RelayGameView(s.Info.Instance, s.Info.Name, s.Started, s.TurnSeconds, s.Peers.Count,
+            return sessions.Select(s => new RelayGameView(s.Info.Instance, s.Info.Name, s.Started, s.Peers.Count,
                 s.Entities.Values.Where(e => !e.Group).Select(e => new RelaySeatView(e.Id, e.Short, e.Account, e.Owner is AwaySeat,
-                    accounts.GetValueOrDefault(e.Owner)?.StandIn == true, e.AwaySince, e.Delivered.Count, e.Sent)).ToList(),
+                    e.AwaySince, e.Delivered.Count, e.Sent)).ToList(),
                 s.Info.MaxPlayers, s.Info.Password.Length > 0)).ToList();
-    }
-
-    public bool SetTurnSeconds(Guid instance, int? seconds)
-    {
-        lock (gate)
-        {
-            var session = sessions.FirstOrDefault(s => s.Info.Instance == instance);
-            if (session is null) return false;
-            session.TurnSeconds = seconds; Save(session); Changed?.Invoke(); return true;
-        }
     }
 
     public void Handle(IRelayPeer peer, byte[] frame)
@@ -286,7 +276,7 @@ public sealed class RelayHub
         if (held.Count != 1) { logger.LogWarning("Relay client {Peer} cannot rejoin {Name} as {Seat}: {Count} held seats match", peer.Label, name, seat, held.Count); Reply(peer, request, RelayProtocol.ErrNoSessions); return; }
         var (session, entity) = held[0];
         var account = accounts.GetValueOrDefault(peer);
-        if (entity.Account is not null && account?.StandIn != true && account?.Id != entity.Account)
+        if (entity.Account is not null && account?.Id != entity.Account)
         { logger.LogWarning("Relay client {Peer} ({Account}) may not take seat {Seat}", peer.Label, account?.Name ?? "no account", seat); Reply(peer, request, RelayProtocol.ErrAccessDenied); return; }
         if (sent < entity.Sent)
             logger.LogInformation("Relay client {Peer} resumes seat {Seat} from a capture that had sent {Sent} of the seat's {Total} messages; it will catch up before its messages are delivered", peer.Label, seat, sent, entity.Sent);
@@ -311,7 +301,7 @@ public sealed class RelayHub
         if (session is not { Started: true } || !session.Entities.TryGetValue(id, out var seat) || seat.Group)
         { logger.LogWarning("Relay client {Peer} cannot resume seat {Seat:x8}: no such started game", peer.Label, id); Reply(peer, request, RelayProtocol.ErrNoSessions); return; }
         var account = accounts.GetValueOrDefault(peer);
-        if (seat.Account is not null && account?.StandIn != true && account?.Id != seat.Account || generation != seat.Generation)
+        if (seat.Account is not null && account?.Id != seat.Account || generation != seat.Generation)
         {
             logger.LogWarning("Relay client {Peer} ({Account}) may not resume seat '{Seat}' generation {Generation} (now {Current})", peer.Label, account?.Name ?? "no account", seat.Short, generation, seat.Generation);
             Reply(peer, request, RelayProtocol.ErrAccessDenied); return;
@@ -382,7 +372,7 @@ public sealed class RelayHub
             id = NewId(session);
         }
         var entity = new RelayEntity { Id = id, Group = group, Owner = peer, Flags = flags, Parent = parent, Short = shortName, Long = longName, Data = data,
-            Account = group || accounts.GetValueOrDefault(peer) is not { StandIn: false } owner ? null : owner.Id };
+            Account = group || accounts.GetValueOrDefault(peer) is not { } owner ? null : owner.Id };
         session.Entities[id] = entity;
         if (parent != 0) session.Entities[parent].Subgroups.Add(id);
         Reply(peer, request, RelayProtocol.Ok, w => w.U32(id).U32(0));
@@ -427,6 +417,7 @@ public sealed class RelayHub
         if (!r.Ok || !Member(peer, out var session) || !session.Entities.TryGetValue(from, out var sender) || sender.Owner != peer) return;
         var message = GameMessage.Parse(data);
         sender.Sent++;
+        if (data.Length >= 4) sender.Colour = BitConverter.ToUInt32(data, 0);
         if (sender.CatchingUp && DateTimeOffset.UtcNow > sender.CatchUpUntil)
         {
             sender.CatchingUp = false;
@@ -456,7 +447,27 @@ public sealed class RelayHub
             if (recipient.Delivered.Count < RelayEntity.DeliveredLimit) { recipient.Delivered.Add(frame); state?.Delivered(session, recipient, frame); }
             if (recipient.Owner is not AwaySeat && !recipient.CatchingUp) recipient.Heard = recipient.Delivered.Count;
             recipient.Owner.Post(frame);
+            if (recipient.Owner is AwaySeat && message.Id == GameMessage.LoadEnd) Acknowledge(session, recipient, sender);
         }
+    }
+
+    /// <summary>
+    /// The engine sending a world waits for each player's two receipts and gives up after a while
+    /// ("Error sending data"). An away seat has the whole transfer in its log for when its player
+    /// returns, so the relay answers in its place.
+    /// </summary>
+    private void Acknowledge(RelaySession session, RelayEntity seat, RelayEntity sender)
+    {
+        foreach (var id in new[] { GameMessage.LoadReceived, GameMessage.LoadReceipt })
+        {
+            byte[] data = [.. BitConverter.GetBytes(seat.Colour), .. BitConverter.GetBytes(seat.Id), .. BitConverter.GetBytes(id), .. BitConverter.GetBytes(0x14u), .. new byte[4]];
+            session.Journal?.Record(seat.Id, sender.Id, data);
+            var frame = new FrameWriter(RelayProtocol.Deliver).U32(seat.Id).U32(sender.Id).Blob(data).Finish();
+            if (sender.Delivered.Count < RelayEntity.DeliveredLimit) { sender.Delivered.Add(frame); state?.Delivered(session, sender, frame); }
+            if (sender.Owner is not AwaySeat && !sender.CatchingUp) sender.Heard = sender.Delivered.Count;
+            sender.Owner.Post(frame);
+        }
+        logger.LogInformation("Game {Session} {Seat:x8} is away; the relay acknowledged the world from {From:x8} for it", session.Info.Name, seat.Id, sender.Id);
     }
 
     private void Chat(IRelayPeer peer, FrameReader r)
@@ -574,7 +585,7 @@ public sealed class AwaySeat(string label) : IRelayPeer
 public readonly record struct GameMessage(uint Id, uint Size, uint Sub, int Length)
 {
     public const uint LoadGame = 0x3E8, LoadChunk = 0x3E9, LoadResend = 0x3EA, LoadEnd = 0x3EB, Departure = 0x3F6, CurrentPlayer = 0x3F8,
-        LoadReceipt = 0x439, Simultaneous = 0x8A2;
+        LoadReceived = 0x438, LoadReceipt = 0x439, Simultaneous = 0x8A2;
     public static GameMessage Parse(byte[] data)
     {
         uint At(int offset) => data.Length >= offset + 4 ? BitConverter.ToUInt32(data, offset) : 0;

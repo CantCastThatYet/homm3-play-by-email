@@ -34,8 +34,8 @@ public class RelayHubTests
     }
 
     // An engine message: sender colour, sender id, message id, size, then payload.
-    private static byte[] Message(uint id, uint sender) =>
-        [.. BitConverter.GetBytes(0u), .. BitConverter.GetBytes(sender), .. BitConverter.GetBytes(id), .. BitConverter.GetBytes(24u), .. new byte[8]];
+    private static byte[] Message(uint id, uint sender, uint colour = 0) =>
+        [.. BitConverter.GetBytes(colour), .. BitConverter.GetBytes(sender), .. BitConverter.GetBytes(id), .. BitConverter.GetBytes(24u), .. new byte[8]];
 
     private static void Send(RelayHub hub, Peer peer, uint from, uint to, byte[] data) =>
         hub.Handle(peer, Body(new FrameWriter(RelayProtocol.Send).U32(from).U32(to).U32(0).Blob(data)));
@@ -141,7 +141,6 @@ public class RelayHubTests
         {
             "red-token" => new RelayAccount("red-id", "Red player"),
             "blue-token" => new RelayAccount("blue-id", "Blue player"),
-            "standin-token" => new RelayAccount("standin", "Stand-in", StandIn: true),
             _ => null
         };
         return hub;
@@ -167,15 +166,15 @@ public class RelayHubTests
 
         hub.Disconnected(blue);
         Assert.True(hub.Games().Single().Seats.Single(s => s.Id == blueId) is { Away: true, AwaySince: not null });
-        // Another player cannot take Blue's seat; Blue's own account and the server's stand-in can.
+        // Another player cannot take Blue's seat; Blue's own account can.
         var intruder = new Peer("intruder"); Hello(hub, intruder, "red-token");
         hub.Handle(intruder, Body(new FrameWriter(RelayProtocol.Rejoin).U32(5).Str("Game").Str("Blue").U32(0).U32(2)));
         Assert.Equal(RelayProtocol.ErrAccessDenied, intruder.ReplyResult(5));
-        var standIn = new Peer("standin"); Hello(hub, standIn, "standin-token");
-        hub.Handle(standIn, Body(new FrameWriter(RelayProtocol.Rejoin).U32(6).Str("Game").Str("Blue").U32(0).U32(2)));
-        Assert.Equal(RelayProtocol.Ok, standIn.ReplyResult(6));
-        Assert.Equal(blueId, CreatePlayer(hub, standIn, 7, RelayProtocol.PlayerServer, "HeroesPost"));
-        Assert.True(hub.Games().Single().Seats.Single(s => s.Id == blueId) is { Away: false, StandIn: true, Account: "blue-id" });
+        var returning = new Peer("blue again"); Hello(hub, returning, "blue-token");
+        hub.Handle(returning, Body(new FrameWriter(RelayProtocol.Rejoin).U32(6).Str("Game").Str("Blue").U32(0).U32(2)));
+        Assert.Equal(RelayProtocol.Ok, returning.ReplyResult(6));
+        Assert.Equal(blueId, CreatePlayer(hub, returning, 7, RelayProtocol.PlayerServer, "HeroesPost"));
+        Assert.True(hub.Games().Single().Seats.Single(s => s.Id == blueId) is { Away: false, Account: "blue-id" });
     }
 
     private static RelayState State(string directory) =>
@@ -288,7 +287,6 @@ public class RelayHubTests
             var (hub, red, blue, redId, blueId) = StartedAccountGame(state);
             Send(hub, red, redId, blueId, Message(GameMessage.Simultaneous, redId));
             Send(hub, blue, blueId, 0, Message(GameMessage.CurrentPlayer, blueId));
-            Assert.True(hub.SetTurnSeconds(Instance, 1200));
             var redReceived = (uint)red.Of(RelayProtocol.Deliver).Count();
             var blueReceived = (uint)blue.Of(RelayProtocol.Deliver).Count();
             hub.Disconnected(blue);
@@ -298,17 +296,18 @@ public class RelayHubTests
 
             var restarted = AccountHub(State(directory));
             var game = Assert.Single(restarted.Games());
-            Assert.Equal((Instance, true, (int?)1200, 0), (game.Instance, game.Started, game.TurnSeconds, game.LiveClients));
+            Assert.Equal((Instance, true, 0), (game.Instance, game.Started, game.LiveClients));
             Assert.All(game.Seats, s => Assert.True(s.Away));
             var blueSeat = game.Seats.Single(s => s.Id == blueId);
             Assert.Equal((2, 3, "blue-id"), (blueSeat.Sent, blueSeat.Delivered, blueSeat.Account));
             Assert.Equal("red-id", game.Seats.Single(s => s.Id == redId).Account);
 
-            // Both live clients take their seats back; Blue gets the message it missed.
+            // Both live clients take their seats back. Red gets the relay's receipts for the world it
+            // sent the away Blue; Blue gets the message it missed.
             var red2 = new Peer("red2"); Hello(restarted, red2, "red-token");
             restarted.Handle(red2, Body(Resume(1, Instance, redId, 0, redReceived, 2)));
             Assert.Equal(RelayProtocol.Ok, red2.ReplyResult(1));
-            Assert.Empty(Delivered(red2));
+            Assert.Equal([GameMessage.LoadReceived, GameMessage.LoadReceipt], Delivered(red2));
             var blue2 = new Peer("blue2"); Hello(restarted, blue2, "blue-token");
             restarted.Handle(blue2, Body(Resume(1, Instance, blueId, 0, blueReceived, 2)));
             Assert.Equal(RelayProtocol.Ok, blue2.ReplyResult(1));
@@ -343,6 +342,29 @@ public class RelayHubTests
         hub.Handle(byId, Body(new FrameWriter(RelayProtocol.Rejoin).U32(1).Str("Game").Str("Player").U32(1).U32(0).U32(blueId)));
         Assert.Equal(RelayProtocol.Ok, byId.ReplyResult(1));
         Assert.Equal(blueId, CreatePlayer(hub, byId, 2, RelayProtocol.PlayerServer, "Player"));
+    }
+
+    [Fact]
+    public void TheRelayAcknowledgesAWorldSentToAnAwaySeat()
+    {
+        var (hub, red, blue, redId, blueId) = StartedGame();
+        Send(hub, blue, blueId, 0, Message(GameMessage.CurrentPlayer, blueId, colour: 3));
+        hub.Disconnected(blue);
+        var before = Delivered(red).Count;
+        Send(hub, red, redId, 0, Message(GameMessage.LoadGame, redId));
+        Send(hub, red, redId, 0, Message(GameMessage.LoadChunk, redId));
+        Assert.Equal(before, Delivered(red).Count);
+        Send(hub, red, redId, 0, Message(GameMessage.LoadEnd, redId));
+        // Both receipts, as Blue's engine would send them: its colour and id in the header, addressed to Red.
+        Assert.Equal([GameMessage.LoadReceived, GameMessage.LoadReceipt], Delivered(red).Skip(before));
+        foreach (var (_, reader) in red.Of(RelayProtocol.Deliver).Skip(before))
+        {
+            Assert.Equal((blueId, redId), (reader.U32(), reader.U32()));
+            var data = reader.Blob();
+            Assert.Equal((3u, blueId, 0x14u), (BitConverter.ToUInt32(data, 0), BitConverter.ToUInt32(data, 4), BitConverter.ToUInt32(data, 12)));
+        }
+        // The receipts are the relay's, not messages Blue's next process has to account for.
+        Assert.Equal(1, hub.Games().Single().Seats.Single(s => s.Id == blueId).Sent);
     }
 
     [Fact]
@@ -417,16 +439,5 @@ public class RelayHubTests
             Assert.Equal(2u, Claim(new Peer("blue-third"), from, 5));
         }
         finally { try { Directory.Delete(directory, true); } catch (IOException) { } }
-    }
-
-    [Fact]
-    public void TurnLimitIsKeptPerGame()
-    {
-        var (hub, _, _, _, _) = StartedGame();
-        var id = hub.Games().Single().Instance;
-        Assert.Null(hub.Games().Single().TurnSeconds);
-        Assert.True(hub.SetTurnSeconds(id, 900));
-        Assert.Equal(900, hub.Games().Single().TurnSeconds);
-        Assert.False(hub.SetTurnSeconds(Guid.NewGuid(), 60));
     }
 }

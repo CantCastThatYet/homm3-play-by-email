@@ -41,7 +41,7 @@ transport differs. HotA's native TCP/IP join screen lists the relay's sessions.
   messages sent/delivered. No DirectPlay provider was used.
 - Existing C# suite: 34/34 passed.
 
-## Away seats, rejoin and the server stand-in
+## Away seats and rejoin
 
 Once the host transmits the started world (engine message `0x3E8`), the relay holds
 seats: a client that disconnects, closes or destroys its player becomes *away*. The
@@ -67,10 +67,10 @@ A fresh HotA process takes a held seat back by resuming a capture of that seat:
    an ordinary participant: it answers the day barrier, receives and merges worlds, and
    broadcasts like the original client.
 
-The same mechanism is the server-side stand-in. When a player leaves after End Turn,
-the server resumes that player's completion capture in its own HotA copy, and the
-stand-in completes the day for the seat. When the player returns, the stand-in is
-captured and closed, and the player's client resumes from that capture.
+Until 2026-10-27 the server also used this mechanism for stand-ins: it resumed an away
+player's capture in its own HotA copy, which completed the day for the seat. Stand-ins were
+removed then. A day now changes only once every player's HotA is in the game; records below
+that mention stand-ins predate the removal.
 
 ### Verification, 2026-10-25
 
@@ -156,19 +156,8 @@ The handover no longer needs scripts.
   armed in advance. A capture taken mid-turn no longer disarms the End Turn capture. The
   server keeps the newest captures per seat (`Relay:CaptureDirectory`) and refuses one that
   consumed fewer relay messages than the stored one.
-- **Stand-ins.** `StandInManager` watches the relay. Ten seconds after a seat goes away
-  (`StandIn:GraceSeconds`), it resumes that seat's latest capture in a free server copy
-  (`StandIn:Copies`, separated by `;`, with `StandIn:NativeDirectory`). The stand-in
-  authenticates with a ticket of its own, which may take any held seat. It fights battles
-  with auto-combat and accepts dialogs with Enter. It stores a capture at the start of each
-  day. If the seat's turn is not ended when the game's turn limit has passed since the day
-  began, it arms a completion capture and ends the turn. The limit defaults to
-  `StandIn:TurnSeconds` (600) and can be changed per game in the app. Failed stand-ins
-  back off before the next attempt.
-- **Continue.** `POST /api/relay/games/{id}/claim` captures and closes the seat's stand-in,
-  unless its turn was already ended and stored. It then holds off new stand-ins for three
-  minutes. The app downloads the latest capture, writes `rejoin=`/`seat=` and resumes it,
-  and the seat keeper takes over.
+- **Continue.** `POST /api/relay/games/{id}/claim` describes the seat's latest capture. The
+  app downloads it, writes `rejoin=`/`seat=` and resumes it, and the seat keeper takes over.
 - **Maps.** Captures record the scenario file (`map_file`, from `world+0x1F6D9`), and resume
   starts its scaffold from that map instead of Judgement Day. The scaffold's world is replaced
   by the seat's, and the resume only checks its size and underground
@@ -249,14 +238,14 @@ launcher and no desktop app:
     once started;
   - lobby chat;
   - a hint bar;
-  - the buttons **Create**, **Join**, **Continue**, **Turn limit**, **Sign out** and **Close**.
+  - the buttons **Create**, **Join**, **Continue**, **Sign out** and **Close**.
 
 - **Push, not polling.** The first time the window opens, a worker thread
   (`native/lobby_client.cpp`) opens its own TCP connection to the game relay, separate from
   the one HotA's DirectPlay uses. It finds the port with `GET /api/relay` and sends Hello with
   the lobby token, then `LobbyWatch`. The server (`RelayLobbyFeed`) answers with the
   player's lobby state and the last 30 chat lines. After that it sends a new state only when
-  the contents change (any session, seat, start, turn limit or stored capture; bursts are
+  the contents change (any session, seat, start or stored capture; bursts are
   merged over 100 ms), and every new chat line as it is posted. State and chat lines are UTF-8
   JSON inside relay frames; the frame types are listed in `RelayProtocol.cs`. The
   connection stays up after the window closes and redials with back-off (2 to 30 seconds)
@@ -270,8 +259,6 @@ launcher and no desktop app:
 - **Join** turns the relay on with a filter, so session enumeration reports only the
   chosen game. It clicks TCP/IP, waits up to 10 seconds for the session to be listed,
   then clicks its row and Join. Double-clicking a game does the same.
-- **Turn limit** cycles through 2 min, 5 min, 10 min, 30 min, 1 h, 4 h and 1 day for the
-  selected game (a `LobbyTurnLimit` frame).
 - **Chat**: a `LobbyChat` frame on the same connection; at most 10 lines per 20 seconds per
   connection. The server keeps the newest 200 lines in memory.
 - Text conversion: HotA text is in the ANSI code page and is sent as UTF-8. Relay session
@@ -315,7 +302,7 @@ through restarts.
 
 `RelayState` (`src/HeroesLobby.Server/Relay/RelayState.cs`) writes every started game to
 `Relay:StateDirectory`, by default a `relay` folder beside the lobby database. Each game is a
-folder with `session.json` (the session, its seats and groups, accounts, generations, turn limit)
+folder with `session.json` (the session, its seats and groups, accounts, generations)
 and one append-only log per seat. The log holds every frame delivered to the seat, every message
 the seat had delivered to others, and the seat's message count. Each record is flushed before the
 frame goes on, so a restarted server can replay anything a client may already have received.
@@ -330,7 +317,7 @@ lost session. It keeps accepting the engine's messages into an outbox (up to 819
 frames received and messages sent. The relay answers with how many of the seat's messages it
 has, replays what the client missed, and the client resends the rest. HotA never sees the gap,
 so a network blip or a server restart costs nothing. A seat's generation rises whenever a new
-process claims it (Continue or a stand-in). An old process that comes back later is refused,
+process claims it (Continue). An old process that comes back later is refused,
 and only then is its session reported lost. A relay that still believes the old connection is
 open hands the seat over anyway. TCP keep-alive probes every 15 seconds detect dead routes.
 
@@ -404,6 +391,24 @@ Checked 2026-10-26 with two R24 HotAs and a local server without stand-ins:
   and the answer to it is delivered. Server tests cover the answered count across a restart, and
   `CaughtUp` with and without the field.
 
+### The relay acknowledges worlds sent to away seats
+
+An engine that transmits a world (`0x3E8`..`0x3EB`) waits for two receipts from every
+recipient, `0x438` and `0x439`, and after a minute or so asks "Error sending data. Keep
+trying??". When the recipient seat is away, the relay now answers both in its place, with the
+seat's colour and id in the header (the colour is taken from the seat's own messages and, after
+a restart, from the frames in the other seats' logs). The transfer itself stays in the away
+seat's log for its player's return; the receipts count as the relay's, not as messages the
+seat's next process has to account for.
+
+Checked 2026-10-27 on a copy of the test game's server state (`.scratch/daychange`): a HotA
+resumed from Blue's day-1 End Turn capture, with nobody else online, received Red's stored
+End Turn difference from the replay, merged, ran the AI turns (the same hero moves as the
+real game, one random object-visit outcome apart) and sent the new day; without the receipts
+it sat at "Sending Data 67%" until the error dialog, with them it went on to day 2 with the
+map ready. For the replay to reach the engine as new, the seat's `Heard` had to equal the
+capture's `relay_consumed`; the catch-up otherwise discards the resumed game's answers.
+
 ### Seat saving in the patch
 
 `native/seat_keeper.cpp` does what the app's `SeatKeeper` did, inside the game:
@@ -433,11 +438,9 @@ A capture of a 72x72 map is about 2.5 MB uncompressed.
 
 ### Continue
 
-**Continue** in the lobby is enabled for a started game where the player is away or a stand-in
-plays the seat.
+**Continue** in the lobby is enabled for a started game where the player is away.
 
-1. A worker thread calls `POST /api/relay/games/{id}/resume`. The server claims the seat as
-   `/claim` does, builds the resume image from the latest capture (`NativeResumeImage`, now shared
+1. A worker thread calls `POST /api/relay/games/{id}/resume`. The server builds the resume image from the latest capture (`NativeResumeImage`, now shared
    with `NativeHost resume`) and returns one package (`ResumePackage.cs`): the image, the queued
    messages, the replay start, the sent count, the map and the seat id.
 2. The patch checks that the map is installed. It writes `HeroesPost.<pid>.resume.bin`,
@@ -459,8 +462,8 @@ message box and is written to `HeroesPost.keeper.log`.
 
 ### Who is in the game
 
-The lobby state now lists every seat of the player's games with its state: Online, Away (since
-when) or StandIn.
+The lobby state now lists every seat of the player's games with its state: Online or Away (since
+when).
 
 - **Lobby.** The row for each game shows how many players are in; hovering it lists them.
 - **Notices.** During a game the patch keeps the lobby connection up. It writes notices to the
@@ -610,10 +613,9 @@ had its buttons back on day 2.
 - A player who quits mid-turn still loses what they did since the last capture (at most about
   four seconds). The relay now delivers those actions only once, but the resumed world lacks them.
 - Finished or abandoned games are never removed from the relay or its state folder.
-- Stand-ins still run in the server's own HotA copies and their windows are still visible. They
-  are needed for a day to advance while a player is away.
-- Not yet tested: contact between human players; more than two humans; a stand-in's battles
-  against a human; Continue on a map whose file name is not plain ASCII (the scaffold request
+- A day advances only while every player's HotA is in the game. A player who ended the turn and
+  quit holds up the next day until they continue.
+- Not yet tested: contact between human players; more than two humans; Continue on a map whose file name is not plain ASCII (the scaffold request
   takes ASCII names only).
 - A sign-in token is stored in plain text in the Windows user's `accounts.ini` and, during a
   Continue, in the tagged continue file.

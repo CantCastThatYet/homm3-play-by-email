@@ -179,16 +179,8 @@ std::string Ago(long long since) {
 }
 std::string SeatText(const hp_lobby_client::Seat& seat) {
     if (seat.state == "Online") return "in the game";
-    if (seat.state == "StandIn") return "the server plays this seat";
     const auto ago = Ago(seat.away_since);
     return ago.empty() ? "away, seat kept" : "away for " + ago + ", seat kept";
-}
-std::string Duration(int seconds) {
-    if (seconds <= 0) return "-";
-    if (seconds % 86400 == 0) return std::to_string(seconds / 86400) + (seconds == 86400 ? " day" : " days");
-    if (seconds % 3600 == 0) return std::to_string(seconds / 3600) + " h";
-    if (seconds % 60 == 0) return std::to_string(seconds / 60) + " min";
-    return std::to_string(seconds) + " s";
 }
 
 // ------------------------------------------------------------- lobby window
@@ -217,7 +209,7 @@ public:
             eTextAlignment::MIDDLE_LEFT, "PassEdBk.pcx", EditId, FALSE, 0, 0);
         // Created this way the field takes keys but would not repaint them.
         if (edit) edit->SetAutoredraw(TRUE);
-        const char* labels[] = {"Create", "Join", "Continue", "Turn limit", "Sign out", "Close", "Server"};
+        const char* labels[] = {"Create", "Join", "Continue", "Sign out", "Close", "Server"};
         for (int i = 0; i < ButtonCount; ++i) {
             auto& b = buttons[i];
             b.label = labels[i];
@@ -274,9 +266,9 @@ protected:
 private:
     static constexpr int Left = 22, ListW = 370, RowH = 22, MineY = 90, MineRows = 4, GamesY = 226, GameRows = 6;
     static constexpr int ChatX = 410, ChatW = 208, ChatH = 252, EditY = MineY + ChatH + 6, EditId = 40;
-    static constexpr int HintX = 12, HintY = H - 33, ButtonCount = 7, ButtonW2 = 92, ButtonGap = 8, ButtonsY = HintY - 10 - 32;
+    static constexpr int HintX = 12, HintY = H - 33, ButtonCount = 6, ButtonW2 = 112, ButtonGap = 8, ButtonsY = HintY - 10 - 32;
     static constexpr int ServerW = 84, StatusX = Left + ServerW + 10;
-    enum { Create, Join, Continue, TurnLimit, SignOut, Close, ServerButton };
+    enum { Create, Join, Continue, SignOut, Close, ServerButton };
     struct GoldButton { H3DlgPcx16* item = nullptr; std::string label; bool enabled = true; int x = 0, y = 0, w = 0, h = 0; };
 
     hp_lobby_client::Snapshot snapshot;
@@ -325,10 +317,10 @@ private:
         for (int i = 0; i < MineRows && i < static_cast<int>(snapshot.mine.size()); ++i) {
             const auto& g = snapshot.mine[i]; const int y = 4 + i * RowH;
             PaintRowBackground(pcx, i, i == mine);
-            const char* icon = g.state == "Playing" ? "playin16.pcx" : g.state == "Away" ? "saved16.pcx" : g.state == "StandIn" ? "frend16.pcx" : "new16.pcx";
+            const char* icon = g.state == "Playing" ? "playin16.pcx" : g.state == "Away" ? "saved16.pcx" : "new16.pcx";
             PaintIcon(pcx, icon, 10, y + 3);
             pcx->TextDraw(H3SmallFont::Get(), NoBraces(g.name).c_str(), 32, y, 130, RowH, i == mine ? eTextColor::GOLD : eTextColor::REGULAR, eTextAlignment::MIDDLE_LEFT);
-            std::string what = g.state == "Lobby" ? "setting up" : g.state == "Playing" ? "you are in" : g.state == "Away" ? "you are away" : "server plays you";
+            std::string what = g.state == "Lobby" ? "setting up" : g.state == "Playing" ? "you are in" : "you are away";
             if (!g.date.empty()) what = "day " + g.date + ", " + what;
             if (g.started && !g.seats.empty()) {
                 const auto in = std::count_if(g.seats.begin(), g.seats.end(), [](const hp_lobby_client::Seat& s) { return s.state == "Online"; });
@@ -378,9 +370,7 @@ private:
         const auto* m = SelectedMine(); const auto* g = SelectedGame();
         buttons[Create].enabled = snapshot.online;
         buttons[Join].enabled = snapshot.online && g && !g->started;
-        buttons[Continue].enabled = snapshot.online && m && m->started && (m->state == "Away" || m->state == "StandIn") && !hp_keeper::Continuing();
-        buttons[TurnLimit].enabled = snapshot.online && m;
-        buttons[TurnLimit].label = m ? "Turn: " + Duration(m->turn_seconds) : "Turn limit";
+        buttons[Continue].enabled = snapshot.online && m && m->started && m->state == "Away" && !hp_keeper::Continuing();
         buttons[SignOut].enabled = snapshot.signed_in;
         buttons[ServerButton].enabled = true;
         for (int i = 0; i < ButtonCount; ++i) PaintButton(i, false, false);
@@ -423,16 +413,6 @@ private:
         switch (which) {
         case Create: choice = {Action::Create, ""}; return true;
         case Join: if (const auto* g = SelectedGame()) { choice = {Action::Join, g->id}; return true; } return false;
-        case TurnLimit:
-            if (const auto* m = SelectedMine()) {
-                static const int presets[] = {120, 300, 600, 1800, 3600, 4 * 3600, 86400};
-                int next = presets[0];
-                for (const int p : presets) if (p > m->turn_seconds) { next = p; break; }
-                hp_lobby_client::SetTurnLimit(m->id, next);
-                snapshot.mine[mine].turn_seconds = next;
-                UpdateButtons();
-            }
-            return false;
         case Continue:
             if (const auto* m = SelectedMine()) { hp_keeper::Continue(m->id); UpdateButtons(); }
             return false;
@@ -468,8 +448,6 @@ private:
             if (m->state == "Playing") return "Your HotA is already in this game.";
             return "Return to the selected game: HotA restarts straight into your seat.";
         }
-        case TurnLimit: return SelectedMine() ? "How long the server waits for a player who left before ending their turn. Click to change."
-                                             : "Select one of your games to change its turn limit.";
         case SignOut: return "Sign out of " + NoBraces(snapshot.account) + ". Your games stay yours: sign in again on any computer.";
         case Close: return "Back to the multiplayer menu.";
         case ServerButton: return "Play on another Heroes Post server. Now: " + snapshot.server;

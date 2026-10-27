@@ -94,7 +94,7 @@ public class RelayLobbyTests
         await using var ann = await Client.Connect(app, await Token(app, "Ann"), "Ann");
         await ann.Send(new FrameWriter(RelayProtocol.LobbyWatch));
         var first = await ann.State();
-        Assert.Equal(("Ann", 600), (first.Player, first.DefaultTurnSeconds));
+        Assert.Equal("Ann", first.Player);
         Assert.Empty(first.Games); Assert.Empty(first.Mine);
         Assert.Empty(await ann.Chat());
 
@@ -116,16 +116,12 @@ public class RelayLobbyTests
         await bob.Say(" ");
         Assert.Equal(RelayProtocol.NoticeText, (await bob.Notice()).Code);
 
-        // A seat Ann creates on the same connection is hers: it shows under her games and she may set its turn limit.
-        await ann.Send(new FrameWriter(RelayProtocol.LobbyTurnLimit).Guid(game.Id).U32(1800));
-        Assert.Equal("You have no seat in this game.", (await ann.Notice()).Text);
+        // A seat Ann creates on the same connection is hers: it shows under her games.
         var mine = Guid.NewGuid();
         await ann.Send(Session(new FrameWriter(RelayProtocol.Open).U32(1).U32(RelayProtocol.OpenCreate), mine, "MineúAnn", ""));
         await ann.Send(new FrameWriter(RelayProtocol.CreatePlayer).U32(2).U32(RelayProtocol.PlayerServer).Str("Ann").Str("Ann").Blob([]));
         RelayLobby state;
         do state = await ann.State(); while (state.Mine.Count == 0);
-        Assert.Equal((mine, 600), (state.Mine[0].Id, state.Mine[0].TurnSeconds));
-        await ann.Send(new FrameWriter(RelayProtocol.LobbyTurnLimit).Guid(mine).U32(1800));
-        Assert.Equal(1800, (await ann.State()).Mine[0].TurnSeconds);
+        Assert.Equal(mine, state.Mine[0].Id);
     }
 }

@@ -10,12 +10,12 @@ static void Check(bool condition, const char* what) {
 int main() {
     using hp_json::Value;
     Value v;
-    Check(hp_json::Parse(R"({"player":"Ann","relayPort":5191,"standIns":true,"mine":[],)"
+    Check(hp_json::Parse(R"({"player":"Ann","relayPort":5191,"online":true,"mine":[],)"
         R"("games":[{"id":"6f1c","name":"Duel","maxPlayers":4,"password":false}],)"
         R"("chat":[{"id":7,"text":"a\"b\\c\u00e9\ud83d\ude00\n"}]})", v), "parses a lobby reply");
     Check(v["player"].str() == "Ann", "reads a string member");
     Check(v["relayPort"].integer() == 5191, "reads an integer member");
-    Check(v["standIns"].truthy(), "reads a boolean member");
+    Check(v["online"].truthy(), "reads a boolean member");
     Check(v["mine"].size() == 0 && v["games"].size() == 1, "reads array sizes");
     Check(v["games"][0]["name"].str() == "Duel" && v["games"][0]["maxPlayers"].integer() == 4, "reads nested members");
     Check(v["chat"][0]["text"].str() == "a\"b\\c\xC3\xA9\xF0\x9F\x98\x80\n", "decodes escapes and surrogate pairs to UTF-8");

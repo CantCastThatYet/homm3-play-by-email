@@ -3,6 +3,21 @@
 What changed for players and server hosts in each release of the Heroes Post patch and server.
 The release workflow publishes each version's section with its GitHub release.
 
+## [Unreleased]
+
+### Removed
+- Stand-ins and the turn limit. The server no longer plays an away player's seat in its own HotA,
+  and the lobby's Turn limit button is gone. A day still changes only once every player's HotA is
+  in the game.
+
+### Server
+- `StandIn:*` settings, `PUT /api/relay/games/{id}/turn-limit` and the `LobbyTurnLimit` frame are
+  gone. `GET /api/relay` returns only the port. Patches up to 0.1.6 still work with this server;
+  their Turn limit button does nothing.
+- The relay acknowledges a world transfer on behalf of an away seat (receipts 0x438 and 0x439 in
+  the seat's colour), so the sender no longer waits for the absent player and fails with "Error
+  sending data". The transfer stays in the seat's log for the player's return.
+
 ## [0.1.6] - 2026-10-27
 
 ### Fixed

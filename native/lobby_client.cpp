@@ -18,7 +18,6 @@
 #include <vector>
 #pragma comment(lib, "winhttp.lib")
 #pragma comment(lib, "ws2_32.lib")
-#pragma comment(lib, "ole32.lib")
 
 namespace hp_lobby_client {
 namespace {
@@ -199,7 +198,7 @@ std::string Problem(const Response& r) {
 // ------------------------------------------------------------- relay frames
 // The relay's framing (RelayProtocol.cs): u32 length of the rest, u16 type, little-endian fields.
 constexpr std::uint32_t ProtocolVersion = 1;
-constexpr std::uint16_t C_HELLO = 1, C_LOBBY_WATCH = 17, C_LOBBY_CHAT = 18, C_LOBBY_TURN_LIMIT = 19;
+constexpr std::uint16_t C_HELLO = 1, C_LOBBY_WATCH = 17, C_LOBBY_CHAT = 18;
 constexpr std::uint16_t S_LOBBY_STATE = 112, S_LOBBY_CHAT = 113, S_LOBBY_NOTICE = 114;
 constexpr std::uint32_t NOTICE_SIGN_IN = 1;
 constexpr std::uint32_t MaxFrame = 4 * 1024 * 1024;
@@ -305,14 +304,12 @@ void ApplyState(const hp_json::Value& v) {
         s.online = true;
         s.player = GameText(v["player"].str());
         s.status = "Connected to " + settings.server + " as {" + s.player + "}";
-        s.default_turn_seconds = static_cast<int>(v["defaultTurnSeconds"].integer());
         s.mine.clear();
         for (const auto& g : v["mine"].items) {
             // HotA names a session "<game>\xFA<host>"; the open-games list already has them apart.
             MyGame m; m.id = g["id"].str(); m.name = BytesText(g["name"].str()); m.seat = BytesText(g["seat"].str());
             m.name = m.name.substr(0, m.name.find('\xFA'));
             m.state = g["state"].str(); m.date = g["captureDate"].str(); m.started = g["started"].truthy();
-            m.turn_seconds = static_cast<int>(g["turnSeconds"].integer());
             for (const auto& p : g["seats"].items) {
                 Seat seat; seat.name = BytesText(p["name"].str()); seat.state = p["state"].str();
                 seat.away_since = UnixSeconds(p["since"].str());
@@ -596,12 +593,5 @@ Snapshot Get() { std::lock_guard<std::mutex> lock(mutex); return state; }
 void SendChat(const std::string& text) {
     Frame frame(C_LOBBY_CHAT); frame.blob(Utf8Text(text));
     if (!Post(frame)) Publish([](Snapshot& s) { s.status = "Message not sent: not connected to the server."; });
-}
-void SetTurnLimit(const std::string& game_id, int seconds) {
-    // Relay game ids are .NET Guids; IIDFromString gives the same byte order as Guid.ToByteArray.
-    GUID id{};
-    if (FAILED(IIDFromString(Wide("{" + game_id + "}", CP_UTF8).c_str(), &id))) return;
-    Frame frame(C_LOBBY_TURN_LIMIT); frame.bytes(&id, sizeof id).u32(static_cast<std::uint32_t>(seconds));
-    if (!Post(frame)) Publish([](Snapshot& s) { s.status = "Turn limit not changed: not connected to the server."; });
 }
 }

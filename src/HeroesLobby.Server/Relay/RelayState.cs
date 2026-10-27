@@ -39,7 +39,7 @@ public sealed class RelayState
             var folder = Folder(session.Info.Instance);
             Directory.CreateDirectory(folder);
             var record = new SavedSession(session.Info.Instance, session.Info.Application, session.Info.Flags, session.Info.MaxPlayers,
-                session.Info.Name, session.Info.Password, session.Info.User, session.TurnSeconds, HostSeat(session),
+                session.Info.Name, session.Info.Password, session.Info.User, HostSeat(session),
                 session.Entities.Values.Select(e => new SavedEntity(e.Id, e.Group, e.Flags, e.Parent, e.Short, e.Long, e.Data, [.. e.Members], [.. e.Subgroups],
                     e.Account, e.AwaySince, e.Generation, e.Heard)).ToList());
             var path = Path.Combine(folder, "session.json");
@@ -117,7 +117,7 @@ public sealed class RelayState
                 var session = new RelaySession
                 {
                     Info = new RelaySessionInfo(saved.Instance, saved.Application, saved.Flags, saved.MaxPlayers, 0, saved.Name, saved.Password, saved.User),
-                    Host = new AwaySeat("away:host"), Started = true, TurnSeconds = saved.TurnSeconds
+                    Host = new AwaySeat("away:host"), Started = true
                 };
                 var now = DateTimeOffset.UtcNow;
                 foreach (var e in saved.Entities)
@@ -134,6 +134,10 @@ public sealed class RelayState
                     entity.Heard = Math.Min(e.Heard ?? entity.Delivered.Count, entity.Delivered.Count);
                     session.Entities[e.Id] = entity;
                 }
+                // Each seat's colour, from the header of a message it sent to another seat.
+                foreach (var frame in session.Entities.Values.SelectMany(x => x.Delivered))
+                    if (frame.Length >= 22 && session.Entities.TryGetValue(BinaryPrimitives.ReadUInt32LittleEndian(frame.AsSpan(6)), out var from))
+                        from.Colour = BinaryPrimitives.ReadUInt32LittleEndian(frame.AsSpan(18));
                 // The host role stays with the host's seat until someone reclaims it.
                 var host = saved.HostSeat is { } id && session.Entities.TryGetValue(id, out var seat) ? seat
                     : session.Entities.GetValueOrDefault(RelayProtocol.ServerPlayerId) ?? session.Entities.Values.FirstOrDefault(x => !x.Group);
@@ -175,7 +179,7 @@ public sealed class RelayState
 public sealed record SavedEntity(uint Id, bool Group, uint Flags, uint Parent, string Short, string Long, byte[] Data, uint[] Members, uint[] Subgroups,
     string? Account, DateTimeOffset? AwaySince, uint Generation = 0, int? Heard = null);
 public sealed record SavedSession(Guid Instance, Guid Application, uint Flags, uint MaxPlayers, string Name, string Password, uint[] User,
-    int? TurnSeconds, uint? HostSeat, List<SavedEntity> Entities);
+    uint? HostSeat, List<SavedEntity> Entities);
 
 [JsonSerializable(typeof(SavedSession))]
 internal sealed partial class RelayStateJson : JsonSerializerContext;

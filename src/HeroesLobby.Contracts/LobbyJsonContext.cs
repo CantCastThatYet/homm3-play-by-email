@@ -32,7 +32,6 @@ namespace HeroesLobby.Contracts;
 [JsonSerializable(typeof(RelayGameInfo))]
 [JsonSerializable(typeof(List<RelayGameInfo>))]
 [JsonSerializable(typeof(RelayClaim))]
-[JsonSerializable(typeof(RelayTurnLimit))]
 [JsonSerializable(typeof(RelayLobby))]
 [JsonSerializable(typeof(List<RelayChatLine>))]
 public partial class LobbyJsonContext : JsonSerializerContext;

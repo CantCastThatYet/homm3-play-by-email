@@ -32,7 +32,7 @@
         <StackPanel Spacing="6">
           <TextBlock Text="HOW IT WORKS" Classes="eyebrow" FontSize="10"/>
           <TextBlock TextWrapping="Wrap" FontSize="13" LineHeight="20" Text="Play HotA opens your copy of HotA connected to this server. In HotA choose New Game, Multiplayer, TCP/IP, then Host or Join: everyone on this server sees the games hosted here. Turn on simultaneous turns in the game options and chat in HotA as usual."/>
-          <TextBlock TextWrapping="Wrap" FontSize="13" LineHeight="20" Classes="muted" Text="Keep this app open while you play: it saves your position on the server. After you end a turn you can close HotA. While you are away the server plays your seat: it finishes a turn you ended, and ends any other turn when the game's turn limit has passed. Come back with Continue."/>
+          <TextBlock TextWrapping="Wrap" FontSize="13" LineHeight="20" Classes="muted" Text="Keep this app open while you play: it saves your position on the server. After you end a turn you can close HotA and come back later with Continue."/>
         </StackPanel>
       </Border>
       <Grid Grid.Row="3" ColumnDefinitions="*,Auto" Margin="0,22,0,10">
@@ -51,11 +51,7 @@
                   </StackPanel>
                   <Button Grid.Column="1" Content="Continue" Classes="primary" IsVisible="{Binding CanContinue}" VerticalAlignment="Top" Click="ContinueClick"/>
                   <TextBlock Grid.Row="1" Grid.ColumnSpan="2" Text="{Binding State}" Foreground="#9DCAA8" FontSize="13" TextWrapping="Wrap" Margin="0,10,0,0"/>
-                  <Grid Grid.Row="2" Grid.ColumnSpan="2" ColumnDefinitions="*,Auto,Auto" Margin="0,10,0,0">
-                    <TextBlock Text="{Binding Saved}" Classes="muted" FontSize="12" VerticalAlignment="Center"/>
-                    <TextBlock Grid.Column="1" Text="Turn limit while away" Classes="muted" FontSize="12" VerticalAlignment="Center" Margin="0,0,10,0"/>
-                    <ComboBox Grid.Column="2" Width="140" ItemsSource="{Binding LimitLabels}" SelectedIndex="{Binding LimitIndex, Mode=OneWay}" SelectionChanged="TurnLimitChanged"/>
-                  </Grid>
+                  <TextBlock Grid.Row="2" Grid.ColumnSpan="2" Text="{Binding Saved}" Classes="muted" FontSize="12" Margin="0,10,0,0"/>
                 </Grid>
               </Border>
             </DataTemplate></ItemsControl.ItemTemplate>

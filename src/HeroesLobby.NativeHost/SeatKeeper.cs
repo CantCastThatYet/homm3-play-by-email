@@ -4,8 +4,8 @@ using System.Text.Json;
 namespace HeroesLobby.NativeHost;
 
 /// <summary>
-/// Keeps the server's copy of a player's seat current while their HotA runs, so a stand-in or a
-/// later Continue resumes where the player left off. It uploads a capture when the player ends a
+/// Keeps the server's copy of a player's seat current while their HotA runs, so a later
+/// Continue resumes where the player left off. It uploads a capture when the player ends a
 /// turn, once at the start of each day, and after the player has acted during a turn.
 /// </summary>
 public sealed class SeatKeeper(int pid, RelayApi api, Action<string> report)
@@ -53,7 +53,7 @@ public sealed class SeatKeeper(int pid, RelayApi api, Action<string> report)
                 try
                 {
                     await api.UploadCapture(instance, manifest, cancellation);
-                    report(completion ? "Turn ended and saved on the server. You can close HotA; a stand-in will finish the day for you if needed."
+                    report(completion ? "Turn ended and saved on the server."
                         : $"Position saved on the server at {DateTime.Now:HH:mm}.");
                 }
                 catch (Exception error) when (error is InvalidOperationException or HttpRequestException or IOException or InvalidDataException)

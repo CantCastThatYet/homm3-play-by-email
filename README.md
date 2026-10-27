@@ -2,17 +2,17 @@
 
 A native desktop companion for self-hosted Heroes III communities. Written in C# with Avalonia, ASP.NET Core, SignalR, and SQLite on .NET 10.
 
-**The Windows prototype plays HotA multiplayer through this server.** HotA's DirectPlay transport is replaced by a relay in the server, so players host and join in HotA's own multiplayer screens and chat in HotA. A player can leave after ending a turn, or mid-turn, and come back later. Meanwhile the server plays their seat with its own HotA copy. It finishes a turn they ended, and ends any other turn after the game's turn limit. See [the relay and its verification](docs/relay-transport.md).
+**The Windows prototype plays HotA multiplayer through this server.** HotA's DirectPlay transport is replaced by a relay in the server, so players host and join in HotA's own multiplayer screens and chat in HotA. A player can leave after ending a turn, or mid-turn, and come back later. The next day starts once every player's HotA is back in the game. See [the relay and its verification](docs/relay-transport.md).
 
 ## Try it
 
-Start the server from this directory. Stand-ins need Windows and prepared HotA copies; see [Playing by hand](docs/relay-transport.md#playing-by-hand):
+Start the server from this directory:
 
 ```sh
 dotnet run --project src/HeroesLobby.Server -- --urls http://0.0.0.0:5080
 ```
 
-Each player opens the desktop app, enters the server address and a name, connects, and clicks **Set up HotA** once. **Play HotA** opens HotA connected to the server. In HotA choose New Game, Multiplayer, TCP/IP, then Host or Join, and turn on simultaneous turns in the game options. Keep the app open while playing: it saves your position on the server. After you leave, your game appears under **Your games** with **Continue**; the turn limit for away seats is chosen there too.
+Each player opens the desktop app, enters the server address and a name, connects, and clicks **Set up HotA** once. **Play HotA** opens HotA connected to the server. In HotA choose New Game, Multiplayer, TCP/IP, then Host or Join, and turn on simultaneous turns in the game options. Keep the app open while playing: it saves your position on the server. After you leave, your game appears under **Your games** with **Continue**.
 
 **In-game lobby (no app).** Players run `HeroesPost-Setup.exe` (see [Player download](#player-download)), or copy `version.dll` and `HeroesPost.Native.dll` into the HotA folder by hand. HotA's multiplayer screen then has a Heroes Post button. The first time, it asks for the server's address; the lobby's Server button changes it later. It then asks you to sign in or register an account (a name and a password that work from any computer), then opens a lobby with your games, the server's games, chat, Create, Join and Continue; see [In-game lobby](docs/relay-transport.md#in-game-lobby-game-patch) and [Accounts](docs/relay-transport.md#accounts).
 
@@ -51,7 +51,7 @@ Linux specifics, checked 2026-10-26 with the image on Ubuntu 24.04 and two HotAs
 
 Keep in mind:
 - **Relay port:** the relay must be reachable directly on the same port number the server listens on (`Relay__Port`), because the server tells clients its own port. It is plain TCP, not HTTP, so it does not go through a reverse proxy. It is also not encrypted, including the sign-in token it carries.
-- **No stand-ins:** stand-ins need Windows and prepared HotA copies, so on Linux nobody plays an away player's seat. The turn limit is not enforced either. The others wait until that player continues. A day still changes without everyone online at once: checked 2026-10-26, both players ended day 3 and quit, the host continued alone and its game waited, then the other player continued and both reached day 4 with identical worlds. That needs patch 0.1.2 or later; with 0.1.1, a host who ended the turn and left before the last player ended it stayed on the old day after Continue. The host leaving again before the others return has not been tried. Change `Lobby__Name` to name your community. `docker compose down` retains the volume; adding `-v` deletes it.
+- **Away players:** nobody plays an away player's seat. The others wait until that player continues. A day still changes without everyone online at once: checked 2026-10-26, both players ended day 3 and quit, the host continued alone and its game waited, then the other player continued and both reached day 4 with identical worlds. That needs patch 0.1.2 or later; with 0.1.1, a host who ended the turn and left before the last player ended it stayed on the old day after Continue. The host leaving again before the others return has not been tried. Change `Lobby__Name` to name your community. `docker compose down` retains the volume; adding `-v` deletes it.
 
 Without Docker:
 
@@ -84,7 +84,7 @@ Game passwords control joining. Game names, map labels, rosters, and preferences
 | Project | Responsibility |
 | --- | --- |
 | `HeroesLobby.Contracts` | Versioned lobby DTOs and source-generated JSON metadata |
-| `HeroesLobby.Server` | Identities, game relay, seat captures, stand-ins, HTTP API; the older lobby API |
+| `HeroesLobby.Server` | Identities, game relay, seat captures, HTTP API; the older lobby API |
 | `HeroesLobby.Desktop` | Avalonia desktop app: per-server identity, Play HotA, Your games, Continue |
 | `HeroesLobby.NativeHost` | HotA adapter control, captures, resume, relay API client and seat keeper |
 | `HeroesLobby.Tests` | Server integration and headless desktop tests |

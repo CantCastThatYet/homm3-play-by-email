@@ -33,8 +33,8 @@ public sealed class RelayChat
 /// <summary>
 /// The in-game lobby, pushed over a relay connection. After Hello with its lobby token a
 /// client sends LobbyWatch; it then gets its lobby state, the recent chat, a new state
-/// whenever its contents change and every new chat line. Chat and turn limits come back
-/// on the same connection.
+/// whenever its contents change and every new chat line. Chat comes back on the same
+/// connection.
 /// </summary>
 public sealed class RelayLobbyFeed
 {
@@ -56,21 +56,19 @@ public sealed class RelayLobbyFeed
     private readonly RelayCaptures captures;
     private readonly RelayChat chat;
     private readonly ILogger<RelayLobbyFeed> logger;
-    private readonly int defaultTurnSeconds;
     private readonly object gate = new();
     private readonly Dictionary<IRelayPeer, Watcher> watchers = [];
     private readonly Timer timer;
 
-    public RelayLobbyFeed(RelayHub hub, RelayCaptures captures, RelayChat chat, IConfiguration config, ILogger<RelayLobbyFeed> logger)
+    public RelayLobbyFeed(RelayHub hub, RelayCaptures captures, RelayChat chat, ILogger<RelayLobbyFeed> logger)
     {
         (this.hub, this.captures, this.chat, this.logger) = (hub, captures, chat, logger);
-        defaultTurnSeconds = StandInManager.TurnSecondsSetting(config);
         timer = new Timer(_ => Publish());
         hub.Changed += Changed;
         captures.Stored += Changed;
     }
 
-    public static bool Handles(ushort type) => type is RelayProtocol.LobbyWatch or RelayProtocol.LobbyChat or RelayProtocol.LobbyTurnLimit;
+    public static bool Handles(ushort type) => type is RelayProtocol.LobbyWatch or RelayProtocol.LobbyChat;
 
     public static RelayOpenGame Open(RelayGameView game)
     {
@@ -89,7 +87,7 @@ public sealed class RelayLobbyFeed
         var type = (ushort)(frame[0] | frame[1] << 8);
         var r = new FrameReader(frame, 2);
         var account = hub.Account(peer);
-        if (account is null || account.StandIn)
+        if (account is null)
         {
             peer.Post(Notice(RelayProtocol.NoticeSignIn, "The server does not know this identity."));
             return;
@@ -106,14 +104,6 @@ public sealed class RelayLobbyFeed
                     return;
                 case RelayProtocol.LobbyChat:
                     Say(peer, account, Encoding.UTF8.GetString(r.Blob()));
-                    return;
-                case RelayProtocol.LobbyTurnLimit:
-                    var id = r.Guid(); var seconds = r.U32();
-                    if (!r.Ok) return;
-                    if (seconds is < 30 or > 7 * 24 * 3600) { peer.Post(Notice(RelayProtocol.NoticeText, "Choose a turn limit between 30 seconds and 7 days.")); return; }
-                    if (hub.Games().FirstOrDefault(g => g.Instance == id) is not { } game || game.Seats.All(s => s.Account != account.Id))
-                    { peer.Post(Notice(RelayProtocol.NoticeText, "You have no seat in this game.")); return; }
-                    hub.SetTurnSeconds(id, (int)seconds);
                     return;
             }
         }
@@ -150,8 +140,8 @@ public sealed class RelayLobbyFeed
     // Sends the watcher's state if it differs from the last one it got.
     private void Push(IRelayPeer peer, Watcher watcher, IReadOnlyList<RelayGameView> games)
     {
-        var state = new RelayLobby(watcher.Account.Name, defaultTurnSeconds,
-            RelayEndpoints.MyGames(watcher.Account.Id, games, captures, defaultTurnSeconds),
+        var state = new RelayLobby(watcher.Account.Name,
+            RelayEndpoints.MyGames(watcher.Account.Id, games, captures),
             games.Select(Open).OrderBy(g => g.Started).ThenBy(g => g.Name, StringComparer.OrdinalIgnoreCase).ToList());
         var json = JsonSerializer.SerializeToUtf8Bytes(state, LobbyJsonContext.Default.RelayLobby);
         if (json.AsSpan().SequenceEqual(watcher.Last)) return;

@@ -10,10 +10,10 @@
 // already in the game's own character set.
 namespace hp_lobby_client {
 struct OpenGame { std::string id, name, host; bool started = false, password = false; int players = 0, max_players = 0; };
-// One player of a game: state is Online, Away or StandIn (the server plays the seat). away_since is
+// One player of a game: state is Online or Away. away_since is
 // Unix seconds, 0 when unknown. Names are raw HotA bytes.
 struct Seat { std::string name, state; long long away_since = 0; };
-struct MyGame { std::string id, name, seat, state, date; bool started = false; int turn_seconds = 0; std::vector<Seat> seats; };
+struct MyGame { std::string id, name, seat, state, date; bool started = false; std::vector<Seat> seats; };
 struct ChatLine { long long id = 0; std::string name, text; };
 
 struct Snapshot {
@@ -29,7 +29,7 @@ struct Snapshot {
     std::string remembered_account; // the last account signed in to this server, kept after signing out
     std::string sign_in_error;      // why the last SignIn failed, empty when it did not
     std::string relay_host, ticket; // where and as whom HotA's DirectPlay connects for Heroes Post games
-    int relay_port = 0, default_turn_seconds = 0;
+    int relay_port = 0;
     std::vector<MyGame> mine;
     std::vector<OpenGame> games;
     std::vector<ChatLine> chat;     // newest last, at most 100 lines
@@ -68,7 +68,6 @@ Reply CallAs(const std::string& token, const char* method, const std::string& pa
 // What went wrong with a call, in the game's character set.
 std::string ProblemText(const Reply& reply);
 void SendChat(const std::string& text);
-void SetTurnLimit(const std::string& game_id, int seconds);
 
 // Text conversions shared with the lobby window.
 std::string GameText(const std::string& utf8);     // server text -> HotA's ANSI code page

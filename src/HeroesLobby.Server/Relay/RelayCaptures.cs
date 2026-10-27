@@ -6,12 +6,12 @@ using HeroesLobby.Contracts;
 
 namespace HeroesLobby.Server.Relay;
 
-/// <summary>A stored capture of one relay seat, the state a stand-in or returning player resumes from.</summary>
+/// <summary>A stored capture of one relay seat, the state a returning player resumes from.</summary>
 public sealed record RelayCapture(string Path, string Kind, int Color, int Day, int Week, int Month,
     long Consumed, long Sent, string MapFile, string Source, DateTimeOffset Stored, string Sha256 = "");
 
 /// <summary>
-/// Latest captures per relay seat, uploaded by players' apps and by stand-ins. Files live under
+/// Latest captures per relay seat, uploaded by players' HotAs. Files live under
 /// Relay:CaptureDirectory/&lt;game&gt;/&lt;seat&gt;/; the newest few are kept.
 /// </summary>
 public sealed class RelayCaptures(IConfiguration config, ILogger<RelayCaptures> logger)
@@ -97,15 +97,14 @@ public sealed class RelayCaptures(IConfiguration config, ILogger<RelayCaptures> 
 public static class RelayEndpoints
 {
     /// <summary>The relay games in which the player holds a seat.</summary>
-    public static List<RelayGameInfo> MyGames(string account, IEnumerable<RelayGameView> games, RelayCaptures captures, int defaultTurnSeconds) =>
+    public static List<RelayGameInfo> MyGames(string account, IEnumerable<RelayGameView> games, RelayCaptures captures) =>
         games.SelectMany(g => g.Seats.Where(s => s.Account == account).Select(s =>
         {
             var capture = captures.Latest(g.Instance, s.Id);
-            var state = !g.Started ? "Lobby" : !s.Away ? (s.StandIn ? "StandIn" : "Playing") : "Away";
-            return new RelayGameInfo(g.Instance, g.Name, g.Started, s.Name, s.Id, state, g.TurnSeconds ?? defaultTurnSeconds,
-                g.LiveClients, capture?.Kind, capture is null ? null : $"{capture.Month}/{capture.Week}/{capture.Day}",
+            var state = !g.Started ? "Lobby" : s.Away ? "Away" : "Playing";
+            return new RelayGameInfo(g.Instance, g.Name, g.Started, s.Name, s.Id, state, g.LiveClients, capture?.Kind, capture is null ? null : $"{capture.Month}/{capture.Week}/{capture.Day}",
                 g.Seats.Select(x => x.Name).ToArray(),
-                g.Seats.Select(x => new RelaySeatInfo(x.Name, x.Away ? "Away" : x.StandIn ? "StandIn" : "Online", x.AwaySince)).ToList());
+                g.Seats.Select(x => new RelaySeatInfo(x.Name, x.Away ? "Away" : "Online", x.AwaySince)).ToList());
         })).ToList();
 
     public static void MapRelayEndpoints(this WebApplication app)
@@ -118,11 +117,10 @@ public static class RelayEndpoints
             return (game, seat);
         }
 
-        app.MapGet("/api/relay", (RelayServer relay, StandInManager standIns) =>
-            new RelayServerInfo(relay.Port, standIns.Enabled, standIns.DefaultTurnSeconds));
+        app.MapGet("/api/relay", (RelayServer relay) => new RelayServerInfo(relay.Port));
 
-        app.MapGet("/api/relay/games", (HttpContext context, LobbyStore lobby, RelayHub hub, RelayCaptures captures, StandInManager standIns) =>
-            MyGames(Who(context, lobby).Id, hub.Games(), captures, standIns.DefaultTurnSeconds));
+        app.MapGet("/api/relay/games", (HttpContext context, LobbyStore lobby, RelayHub hub, RelayCaptures captures) =>
+            MyGames(Who(context, lobby).Id, hub.Games(), captures));
 
         app.MapPost("/api/relay/games/{id:guid}/captures", async (Guid id, HttpContext context, LobbyStore lobby, RelayHub hub, RelayCaptures captures) =>
         {
@@ -130,8 +128,6 @@ public static class RelayEndpoints
             var limit = context.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpMaxRequestBodySizeFeature>();
             if (limit is { IsReadOnly: false }) limit.MaxRequestBodySize = NativeCaptureArchive.MaxBytes;
             var (_, seat) = Mine(hub, id, player);
-            // A stand-in holds the seat: its captures are newer than anything the player's app still has.
-            if (seat.StandIn) throw new LobbyError(409, "A stand-in is playing this seat.");
             using var body = new MemoryStream();
             await context.Request.Body.CopyToAsync(body, context.RequestAborted);
             try { var capture = captures.Store(id, seat.Id, body.ToArray(), "player"); return Results.Ok(new { capture.Kind, capture.Consumed }); }
@@ -144,7 +140,6 @@ public static class RelayEndpoints
         {
             var player = Who(context, lobby);
             var (_, seat) = Mine(hub, id, player);
-            if (seat.StandIn) throw new LobbyError(409, "A stand-in is playing this seat.");
             using var body = new MemoryStream();
             await context.Request.Body.CopyToAsync(body, context.RequestAborted);
             try
@@ -159,27 +154,25 @@ public static class RelayEndpoints
             catch (InvalidDataException error) { throw new LobbyError(400, "Invalid capture difference: " + error.Message); }
         });
 
-        // Hands a seat back to its player: stops the stand-in after capturing it, then serves the latest capture.
-        app.MapPost("/api/relay/games/{id:guid}/claim", async (Guid id, HttpContext context, LobbyStore lobby, RelayHub hub, RelayCaptures captures, StandInManager standIns) =>
+        // Describes the seat's latest capture, which the player's HotA resumes from.
+        app.MapPost("/api/relay/games/{id:guid}/claim", (Guid id, HttpContext context, LobbyStore lobby, RelayHub hub, RelayCaptures captures) =>
         {
             var player = Who(context, lobby);
             var (game, seat) = Mine(hub, id, player);
             if (!game.Started) throw new LobbyError(409, "This game has not started.");
-            if (!seat.Away && !seat.StandIn) throw new LobbyError(409, "Your HotA is already connected to this game.");
-            await standIns.Release(id, seat.Id, context.RequestAborted);
+            if (!seat.Away) throw new LobbyError(409, "Your HotA is already connected to this game.");
             var capture = captures.Latest(id, seat.Id) ?? throw new LobbyError(404, "There is no saved position for your seat yet.");
             return new RelayClaim(id, game.Name, seat.Name, capture.Color, capture.Kind, capture.MapFile);
         });
 
-        // The in-game Continue: claims the seat like /claim, then serves everything the player's HotA
-        // needs to restart into it, built from the latest capture (see ResumePackage).
-        app.MapPost("/api/relay/games/{id:guid}/resume", async (Guid id, HttpContext context, LobbyStore lobby, RelayHub hub, RelayCaptures captures, StandInManager standIns) =>
+        // The in-game Continue: serves everything the player's HotA needs to restart into its seat,
+        // built from the latest capture (see ResumePackage).
+        app.MapPost("/api/relay/games/{id:guid}/resume", (Guid id, HttpContext context, LobbyStore lobby, RelayHub hub, RelayCaptures captures) =>
         {
             var player = Who(context, lobby);
             var (game, seat) = Mine(hub, id, player);
             if (!game.Started) throw new LobbyError(409, "This game has not started.");
-            if (!seat.Away && !seat.StandIn) throw new LobbyError(409, "Your HotA is already connected to this game.");
-            await standIns.Release(id, seat.Id, context.RequestAborted);
+            if (!seat.Away) throw new LobbyError(409, "Your HotA is already connected to this game.");
             var capture = captures.Latest(id, seat.Id) ?? throw new LobbyError(404, "There is no saved position for your seat yet.");
             NativeResumeImage image;
             try { using var file = File.OpenRead(capture.Path); image = NativeResumeImage.Build(file, capture.Color, relayRejoin: true); }
@@ -196,13 +189,5 @@ public static class RelayEndpoints
             context.Response.Headers.CacheControl = "no-store";
             return Results.File(capture.Path, "application/octet-stream", "seat.hpcap");
         });
-
-        app.MapPut("/api/relay/games/{id:guid}/turn-limit", (Guid id, RelayTurnLimit request, HttpContext context, LobbyStore lobby, RelayHub hub) =>
-        {
-            Mine(hub, id, Who(context, lobby));
-            if (request.TurnSeconds is < 30 or > 7 * 24 * 3600) throw new LobbyError(400, "Choose a turn limit between 30 seconds and 7 days.");
-            hub.SetTurnSeconds(id, request.TurnSeconds);
-            return Results.Ok(request);
-        }).RequireRateLimiting("writes");
     }
 }

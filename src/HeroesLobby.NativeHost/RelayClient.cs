@@ -92,10 +92,4 @@ public sealed class RelayApi(HttpClient http, string token)
         await using var file = new FileStream(destination, FileMode.Create, FileAccess.Write, FileShare.None);
         await response.Content.CopyToAsync(file, cancellation);
     }
-
-    public async Task SetTurnLimit(Guid game, int seconds, CancellationToken cancellation)
-    {
-        using var response = await http.SendAsync(Message(HttpMethod.Put, $"/api/relay/games/{game}/turn-limit", JsonContent.Create(new RelayTurnLimit(seconds), LobbyJsonContext.Default.RelayTurnLimit)), cancellation);
-        await Check(response, cancellation);
-    }
 }

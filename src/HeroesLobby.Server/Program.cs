@@ -16,8 +16,6 @@ builder.Services.AddHostedService(services => services.GetRequiredService<RelayS
 builder.Services.AddSingleton<RelayCaptures>();
 builder.Services.AddSingleton<RelayChat>();
 builder.Services.AddSingleton<RelayLobbyFeed>();
-builder.Services.AddSingleton<StandInManager>();
-builder.Services.AddHostedService(services => services.GetRequiredService<StandInManager>());
 builder.Services.AddSignalR(options => options.MaximumReceiveMessageSize = 4096);
 builder.Services.AddRateLimiter(options =>
 {
@@ -32,11 +30,9 @@ builder.Services.AddRateLimiter(options =>
 });
 var app = builder.Build();
 var lobbyStore = app.Services.GetRequiredService<LobbyStore>();
-// Relay clients identify themselves with their lobby token; the server's stand-ins with their own ticket.
-var standInManager = app.Services.GetRequiredService<StandInManager>();
+// Relay clients identify themselves with their lobby token.
 app.Services.GetRequiredService<RelayHub>().Authenticate = ticket =>
 {
-    if (ticket == standInManager.Ticket) return standInManager.Account;
     try { var player = lobbyStore.Authenticate("Bearer " + ticket); return new RelayAccount(player.Id, player.DisplayName); }
     catch (LobbyError) { return null; }
 };

@@ -105,12 +105,6 @@ public class DesktopTests
             Assert.Equal("Away", row.Game.State);
             Assert.False(row.CanContinue); // nothing saved for the seat yet
             Capture(window, "02-your-games.png");
-
-            // The turn limit an away seat's stand-in waits is chosen per game.
-            var limit = window.GetVisualDescendants().OfType<ComboBox>().Single();
-            Assert.Equal("10 minutes", limit.SelectedItem); // the server default
-            limit.SelectedIndex = 4;
-            await Until(() => hub.Games().Single().TurnSeconds == 3600);
         }
         catch (Exception error)
         {

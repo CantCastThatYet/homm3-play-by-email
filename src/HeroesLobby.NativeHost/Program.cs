@@ -12,7 +12,7 @@ internal static class Program
         {
             if (args.Length is 5 or 6 && args[0] is "play" or "continue")
             {
-                // Development stand-in for the app: start or continue a relay game, then keep the seat saved until HotA closes.
+                // Development substitute for the app: start or continue a relay game, then keep the seat saved until HotA closes.
                 var token = Environment.GetEnvironmentVariable("HEROES_POST_TOKEN") ?? throw new InvalidOperationException("Set HEROES_POST_TOKEN to the player's token.");
                 var server = new Uri(args[3]);
                 using var http = new HttpClient { BaseAddress = server, Timeout = TimeSpan.FromSeconds(90) };

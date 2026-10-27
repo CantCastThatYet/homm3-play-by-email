@@ -225,7 +225,6 @@ public:
                 if (!known.empty() && known != seat.state) {
                     if (seat.state == "Online") Notice("{" + seat.name + "} is back in the game.");
                     else if (seat.state == "Away") Notice("{" + seat.name + "} left the game. Their seat is kept until they return.");
-                    else if (seat.state == "StandIn") Notice("The server is playing {" + seat.name + "}'s turn.");
                 }
                 known = seat.state;
             }
@@ -295,7 +294,6 @@ void Prepare(const std::string& id) {
     std::string gameName;
     for (const auto& g : snapshot.mine) if (g.id == id) gameName = g.name;
     if (!snapshot.online || snapshot.relay_host.empty()) { fail("Cannot continue: not connected to the server."); return; }
-    // Claiming may wait for the server's stand-in to save the seat first.
     const auto reply = hp_lobby_client::Call("POST", "/api/relay/games/" + id + "/resume", "", L"application/json", 256u * 1024 * 1024, 180);
     if (reply.status != 200) { fail("Cannot continue: " + hp_lobby_client::ProblemText(reply)); return; }
     // ResumePackage.cs: "HPK1", color, session, seat, from, sent, map, resume image, deferred, deferred count.
@@ -392,8 +390,10 @@ void ResumeAfterRestart() {
     std::wstring bom = L"\xFEFF" + session;
     if (!WriteFileBytes(hp::HandoffPath(folder, tag, L"session.ini"), bom.data(), bom.size() * sizeof(wchar_t))) { Fail("The session file could not be written to the HotA folder."); return; }
     until = deadline(30000);
-    while (!Ok("bootstrap_session")) {
-        if (GetTickCount64() > until) { Fail("HotA could not start the game from its main menu."); return; }
+    for (;;) {
+        const auto started = Run("bootstrap_session");
+        if (started["ok"].truthy()) break;
+        if (GetTickCount64() > until) { Fail("HotA could not start the game from its main menu (" + started["error"]["message"].str() + ")."); return; }
         Sleep(500);
     }
     until = deadline(120000);

@@ -31,10 +31,10 @@ public static class RelayProtocol
     // relay then counts every delivered frame as answered.
 
     // The in-game lobby on its own connection, after Hello. LobbyWatch subscribes; LobbyChat
-    // carries UTF-8 text; LobbyTurnLimit is a game id and seconds. The server pushes
+    // carries UTF-8 text. The server pushes
     // LobbyState (UTF-8 JSON RelayLobby) when it changes, LobbyChatLines (UTF-8 JSON array of
     // RelayChatLine) and LobbyNotice (u32 code, UTF-8 text).
-    public const ushort LobbyWatch = 17, LobbyChat = 18, LobbyTurnLimit = 19;
+    public const ushort LobbyWatch = 17, LobbyChat = 18;
     public const ushort LobbyState = 112, LobbyChatLines = 113, LobbyNotice = 114;
     public const uint NoticeText = 0, NoticeSignIn = 1;
 
