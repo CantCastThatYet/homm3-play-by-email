@@ -2,7 +2,7 @@
 
 ## Local relay checks on 2026-12-31
 
-- All 72 .NET 10 Release tests passed. They covered the relay, account recovery and password changes, archiving,
+- All 77 .NET 10 Release tests passed. They covered the relay, account recovery and password changes, archiving,
   worker scheduling, fragmented WebSocket frames, live reconnect and desktop behavior.
   The native x86 suite passed. The native relay test passed 55 checks over TCP
   and 55 over secure WebSockets, including reconnect and replay.
@@ -16,12 +16,19 @@
   snapshot and advanced it to day two with no players online. In the restart
   test the server recovered the two transfer receipts, suppressed the first
   player's duplicate world and assigned each of the three seats exactly once.
-- With Auto Combat enabled on a private Windows installation, an AI attacked
-  Red on day 15 after all three players had ended and left. The worker defended,
-  lost the siege, and saved day 16. The last player also saved day 16. After
-  a server restart, a fresh client continued Red with the surviving town,
-  no hero and 52,000 gold. The battle did not recur. Red ended day 16 and the
-  server stored that turn. The full change with combat took about 168 seconds.
+- Owner-only defense tests sent targeted battle frames through the relay. A
+  lobby client received the defender's notice. The request survived a server
+  restart and a second disconnect. A worker could neither claim an attacked
+  seat nor answer a request that arrived while it held the seat. Only the
+  returning player could send the matching response.
+- With the final patch, a two-player Air Supremacy save advanced to day two
+  with everyone offline on both Windows and Wine. The Wine container ignored
+  the former auto-defense setting and kept both HD settings and the registry
+  Quick Combat preference off.
+- An earlier experimental build completed a three-player siege automatically.
+  That behavior has been removed. The current tests cover the battle exchange
+  at the relay, not a full manual siege in HotA. A battle in progress has no
+  server-side snapshot.
 - The PowerShell account helper generated a recovery code, reset the password,
   changed it again and listed games against a local test account.
 - The local 0.1.7 installer and manual ZIP passed their SHA-256 checks. Both

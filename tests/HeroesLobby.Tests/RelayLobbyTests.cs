@@ -102,6 +102,37 @@ public class RelayLobbyTests
     }
 
     [Fact]
+    public async Task AnOfflineDefenderGetsABattleNoticeInTheLobby()
+    {
+        await using var app = new LobbyFactory();
+        var game = Guid.NewGuid();
+        var hub = app.Services.GetRequiredService<RelayHub>();
+        var ownerToken = await Token(app, "Defender");
+        var owner = new Peer();
+        var other = new Peer();
+        void Handle(Peer peer, FrameWriter frame) => hub.Handle(peer, frame.Finish()[4..]);
+        Handle(owner, new FrameWriter(RelayProtocol.Hello).U32(RelayProtocol.Version).Str(ownerToken).Str("Red"));
+        Handle(owner, Session(new FrameWriter(RelayProtocol.Open).U32(1).U32(RelayProtocol.OpenCreate), game, "Game", ""));
+        Handle(owner, new FrameWriter(RelayProtocol.CreatePlayer).U32(2).U32(RelayProtocol.PlayerServer).Str("Red").Str("").Blob([]));
+        Handle(other, Session(new FrameWriter(RelayProtocol.Open).U32(1).U32(RelayProtocol.OpenJoin), game, "Game", ""));
+        Handle(other, new FrameWriter(RelayProtocol.CreatePlayer).U32(2).U32(0).Str("Blue").Str("").Blob([]));
+        var blue = hub.Games().Single().Seats.Single(s => s.Name == "Blue").Id;
+        void Send(uint message) => Handle(other, new FrameWriter(RelayProtocol.Send).U32(blue).U32(1).U32(0)
+            .Blob([.. BitConverter.GetBytes(1u), .. BitConverter.GetBytes(blue), .. BitConverter.GetBytes(message),
+                .. BitConverter.GetBytes(24u), .. new byte[8]]));
+        Send(GameMessage.LoadGame);
+        hub.Disconnected(owner);
+        await using var lobby = await Client.Connect(app, ownerToken, "Red");
+        await lobby.Send(new FrameWriter(RelayProtocol.LobbyWatch));
+        Assert.Null(Assert.Single((await lobby.State()).Mine).RequiredAction);
+        Send(GameMessage.BattleStart);
+        var pending = Assert.Single((await lobby.State()).Mine);
+        Assert.Equal("Battle", pending.RequiredAction);
+        Assert.Equal("Away", pending.State);
+        Assert.Equal("Battle", pending.Seats!.Single(s => s.Name == "Red").RequiredAction);
+    }
+
+    [Fact]
     public async Task Lobby_is_pushed_over_the_relay_connection()
     {
         await using var app = new LobbyFactory();

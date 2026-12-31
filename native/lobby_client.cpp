@@ -295,9 +295,9 @@ void ApplyState(const hp_json::Value& v) {
             // HotA names a session "<game>\xFA<host>"; the open-games list already has them apart.
             MyGame m; m.id = g["id"].str(); m.name = BytesText(g["name"].str()); m.seat = BytesText(g["seat"].str());
             m.name = m.name.substr(0, m.name.find('\xFA'));
-            m.state = g["state"].str(); m.date = g["captureDate"].str(); m.started = g["started"].truthy();
+            m.state = g["state"].str(); m.action = g["requiredAction"].str(); m.date = g["captureDate"].str(); m.started = g["started"].truthy();
             for (const auto& p : g["seats"].items) {
-                Seat seat; seat.name = BytesText(p["name"].str()); seat.state = p["state"].str();
+                Seat seat; seat.name = BytesText(p["name"].str()); seat.state = p["state"].str(); seat.action = p["requiredAction"].str();
                 seat.away_since = UnixSeconds(p["since"].str());
                 m.seats.push_back(seat);
             }

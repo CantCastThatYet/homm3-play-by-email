@@ -9,13 +9,9 @@ getent hosts "$(hostname)" >/dev/null || { echo "The merger needs a resolvable c
 export WINEPREFIX=/home/app/prefix DISPLAY=:97
 mkdir -p "$WINEPREFIX"
 Xvfb "$DISPLAY" -screen 0 1280x800x24 -nolisten tcp &
-# Create the dedicated prefix before setting the unattended battle option.
+# Disable both quick combat preferences in the private worker installation.
 wineboot --init || test -f "$WINEPREFIX/system.reg"
-case "${Merger__AutoCombat:-false}" in
-  true|True|TRUE) quick=1 ;;
-  *) quick=0 ;;
-esac
-wine reg add 'HKLM\Software\New World Computing\Heroes of Might and Magic® III\1.0' /v 'Quick Combat' /t REG_DWORD /d "$quick" /f
+wine reg add 'HKLM\Software\New World Computing\Heroes of Might and Magic® III\1.0' /v 'Quick Combat' /t REG_DWORD /d 0 /f
 wine reg add 'HKCU\Software\Wine\Drivers' /v Audio /d '' /f
 # Wine maps Unix paths through Z:, whose root is a reparse point. Keep the
 # journal on C: so the adapter's normal parent-directory checks still apply.
@@ -25,6 +21,6 @@ cp -R /install/. "$Merger__Game/"
 chmod -R u+rwX "$Merger__Game"
 cd "$Merger__Game"
 sed -i 's/^AutoUpdate=true/AutoUpdate=false/' HotA_Setup.ini
-sed -i -e 's/<Update.CheckAtStart> = 1/<Update.CheckAtStart> = 0/' -e "s/<Quick Combat> = [01]/<Quick Combat> = $quick/" _HD3_Data/Settings/hota.ini
+sed -i -e 's/<Update.CheckAtStart> = 1/<Update.CheckAtStart> = 0/' -e 's/<Quick Combat> = [01]/<Quick Combat> = 0/' -e 's/<HD\.QuickCombat> = [01]/<HD.QuickCombat> = 0/' _HD3_Data/Settings/hota.ini
 cd /app
 exec dotnet HeroesLobby.Server.dll

@@ -79,11 +79,11 @@ public class MergerTests
         var a = Guid.NewGuid(); var b = Guid.NewGuid();
         Assert.True(MergerService.CanStart(a, [a], 1));
         Assert.False(MergerService.CanStart(b, [a], 1));
+        Assert.True(MergerService.CanStart(b, [a], 1, waiting: [a]));
+        Assert.False(MergerService.CanStart(Guid.NewGuid(), [a, b], 1, waiting: [a, b]));
         Assert.True(MergerService.CanStart(b, [a], 2));
         Assert.True(MergerService.CanStart(a, [a, b], 2));
         Assert.False(MergerService.CanStart(a, [a, b, a], 2));
-        Assert.True(MergerService.CanStart(a, [a, b, a], 2, defending: 1));
-        Assert.False(MergerService.CanStart(a, [a, b, a, a], 2, defending: 1));
         Assert.True(MergerService.CanStart(b, [a, b, a], 2));
     }
 
@@ -102,38 +102,18 @@ public class MergerTests
         Assert.Empty(MergerService.Pending([game], (_, seat) => Capture(seat == 2 ? "current" : "completion")));
     }
 
-    [Fact]
-    public void DefenceNeedsAnAiAttackFromTheLastEngineAndExplicitOptIn()
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void PendingPlayerInputPausesOnlyThatGameEvenWithCompletedTurns(bool battle)
     {
-        var red = new RelayEntity { Id = 1, Group = false, Owner = new AwaySeat("Red"), Colour = 0 };
-        var blue = new RelayEntity { Id = 2, Group = false, Owner = new AwaySeat("Blue"), Colour = 1 };
-        static byte[] Frame(uint sender, uint id, uint current = 0)
-        {
-            byte[] data = [.. BitConverter.GetBytes(sender - 1), .. BitConverter.GetBytes(sender), .. BitConverter.GetBytes(id),
-                .. BitConverter.GetBytes(24u), .. new byte[4], .. BitConverter.GetBytes(current)];
-            return new FrameWriter(RelayProtocol.Deliver).U32(sender).U32(1).Blob(data).Finish();
-        }
-        bool Waiting() => RelayHub.AiBattleWaiting(red, [red, blue]);
-        red.Delivered.Add(Frame(2, GameMessage.BattleStart));
-        Assert.False(Waiting());
-        red.Delivered.Clear();
-        red.Delivered.Add(Frame(2, GameMessage.CurrentPlayer, 1)); // human
-        red.Delivered.Add(Frame(2, GameMessage.BattleStart));
-        Assert.False(Waiting());
-        red.Delivered[0] = Frame(1, GameMessage.CurrentPlayer, 6); // wrong engine
-        Assert.False(Waiting());
-        red.Delivered[0] = Frame(2, GameMessage.CurrentPlayer, 6);
-        Assert.True(Waiting());
-        red.Heard = red.Delivered.Count;
-        Assert.False(Waiting());
-
-        var game = new RelayGameView(Guid.NewGuid(), "Battle", true, 1, [
-            new(1, "Red", "r", true, null, 2, 1, BattleWaiting: true),
-            new(2, "Blue", "b", false, null, 1, 2, Colour: 1)
+        var paused = new RelayGameView(Guid.NewGuid(), "Paused", true, 0, [
+            new(1, "Red", "r", true, null, 2, 1, MustAct: true, Prompt: new(1, battle)),
+            new(2, "Blue", "b", true, null, 1, 2, Colour: 1, MustAct: true)
         ]);
-        Assert.Empty(MergerService.Pending([game], (_, _) => Capture("completion")));
-        Assert.Empty(MergerService.Pending([game], (_, _) => Capture("current"), autoCombat: true));
-        Assert.Equal(1u, Assert.Single(MergerService.Pending([game], (_, _) => Capture("completion"), autoCombat: true)).Seat.Id);
+        var other = paused with { Instance = Guid.NewGuid(), Seats = [paused.Seats[1]] };
+        var job = Assert.Single(MergerService.Pending([paused, other], (_, _) => Capture("completion")));
+        Assert.Equal(other.Instance, job.Game.Instance);
     }
 
     [Fact]

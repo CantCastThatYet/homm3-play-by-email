@@ -465,26 +465,39 @@ What HD needs, found on the way:
 - The saved End Turn table identifies the last colour by its missing successor. Both
   intermediate and last participants have role 1. An intermediate seat can clear its
   done flag immediately after it forwards a world.
-- There is one exception to the normal save rule. A worker that defends against an AI
-  attack also needs a new save to avoid fighting the same battle on Continue.
 
 On startup and whenever a game or capture changes, the scheduler checks for absent
 players with a completed turn on the latest saved day. It ignores mid-turn saves.
 The first colour acts on a later colour's Done or the new day's world. Later colours
 act on a predecessor's complete transfer (`LoadEnd`). A five-second rescan covers missed
 events. Failed jobs that still have work back off for 2, 4, 8 and up to 60 minutes.
-Each active game has room for the first and last engines simultaneously, plus an
-engine for each additional defender. The server restores the replay position at least
+Each active game has room for the first and last engines simultaneously. One
+extra engine per configured slot may wait on a human defender. The server
+restores the replay position at least
 as far as the latest saved capture's consumed frame count. If both world receipts
 from a later player reached disk before the session metadata, the server also
 treats that transfer as answered. A single receipt or mismatched senders are
 insufficient. A subsequent battle or new day remains pending.
 
-With the experimental `Merger:AutoCombat` option, a targeted battle request (0x3ED)
-after a current-player announcement (0x3F8) for an AI colour can wake an away
-defender. Both messages must come from the last human's engine. The worker checks
-the active colour against the human rows from End Turn before using HotA's Auto
-Combat command. The option defaults to off. Human opponents must play live.
+### Waiting for a player
+
+A direct battle request (0x3ED) stays in the defender's message log. The relay
+records the requesting seat and replay position. Only the defender's own client
+can answer with the matching message to that seat. An invitation that arrives
+during a worker claim stays out of that worker's inbox. The server releases it
+and prevents reassignment. The lobby keeps the seat away and shows a required
+action of `Battle` or `Decision`. The player returns with **Continue**.
+
+While an opponent waits for the defender, that worker's timeout is suspended.
+An invitation survives a relay restart. The live battle and the attacker's
+in-memory state still require the running game processes. Keep the server up
+through the fight. Native sequential play and PvP still require live players.
+
+If the worker's own seat enters battle or encounters an unrecognized dialog,
+it exits and the server requests the owner. The player resumes from their
+last save and replays the pending transfer. No mid-battle snapshot is made.
+The worker only acknowledges a recognized informational dialog with a single
+OK button. Quick Combat must be off on Windows. Wine disables it at startup.
 
 ### Seat saving in the patch
 

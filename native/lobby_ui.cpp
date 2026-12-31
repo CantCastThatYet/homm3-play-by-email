@@ -178,6 +178,8 @@ std::string Ago(long long since) {
     return std::to_string((s + 43200) / 86400) + " days";
 }
 std::string SeatText(const hp_lobby_client::Seat& seat) {
+    if (seat.action == "Battle") return "must defend";
+    if (seat.action == "Decision") return "decision needed";
     if (seat.state == "Online") return "in the game";
     const auto ago = Ago(seat.away_since);
     return ago.empty() ? "away, seat kept" : "away for " + ago + ", seat kept";
@@ -322,12 +324,16 @@ private:
             pcx->TextDraw(H3SmallFont::Get(), NoBraces(g.name).c_str(), 32, y, 130, RowH, i == mine ? eTextColor::GOLD : eTextColor::REGULAR, eTextAlignment::MIDDLE_LEFT);
             std::string what = g.state == "Lobby" ? "setting up" : g.state == "Playing" ? "you are in" :
                 g.state == "Merging" ? "changing day" : g.state == "LiveOnly" ? "live play only" : g.date.empty() ? "no save yet" : "you are away";
-            if (!g.date.empty()) what = "day " + g.date + ", " + what;
-            if (g.started && !g.seats.empty()) {
+            if (g.action == "Battle") what = "Battle! Continue to defend";
+            else if (g.action == "Decision") what = "Continue to decide";
+            else if (std::any_of(g.seats.begin(), g.seats.end(), [](const hp_lobby_client::Seat& s) { return !s.action.empty(); }))
+                what = "Waiting for a player";
+            else if (!g.date.empty()) what = "day " + g.date + ", " + what;
+            if (g.started && g.action.empty() && !g.seats.empty()) {
                 const auto in = std::count_if(g.seats.begin(), g.seats.end(), [](const hp_lobby_client::Seat& s) { return s.state == "Online"; });
                 what += ", " + std::to_string(in) + "/" + std::to_string(g.seats.size()) + " in";
             }
-            pcx->TextDraw(H3SmallFont::Get(), what.c_str(), 164, y, ListW - 176, RowH, eTextColor::GRAY, eTextAlignment::MIDDLE_RIGHT);
+            pcx->TextDraw(H3SmallFont::Get(), what.c_str(), 164, y, ListW - 176, RowH, g.action.empty() ? eTextColor::GRAY : eTextColor::GOLD, eTextAlignment::MIDDLE_RIGHT);
         }
     }
     void PaintGames() {

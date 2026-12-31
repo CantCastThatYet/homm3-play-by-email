@@ -136,17 +136,22 @@ public static class RelayEndpoints
             var state = !g.Started ? "Lobby" : s.LiveOnly ? "LiveOnly" : s.Merging ? "Merging" : s.Away ? "Away" : "Playing";
             return new RelayGameInfo(g.Instance, g.Name, g.Started, s.Name, s.Id, state, g.LiveClients - g.Seats.Count(x => x.Merging), s.LiveOnly ? null : capture?.Kind, s.LiveOnly || capture is null ? null : $"{capture.Month}/{capture.Week}/{capture.Day}",
                 g.Seats.Select(x => x.Name).ToArray(),
-                g.Seats.Select(x => new RelaySeatInfo(x.Name, x.Away || x.Merging ? "Away" : "Online", x.AwaySince)).ToList());
+                g.Seats.Select(x => new RelaySeatInfo(x.Name, x.Away || x.Merging ? "Away" : "Online", x.AwaySince, x.RequiredAction)).ToList(), s.RequiredAction);
         })).ToList();
 
     public static void MapRelayEndpoints(this WebApplication app)
     {
         static PlayerInfo Who(HttpContext context, LobbyStore lobby) => lobby.Authenticate(context.Request.Headers.Authorization.ToString());
         // Who made the capture: the player's HotA, or the server's merger acting for the player.
-        static string Source(HttpContext context, LobbyStore lobby, Guid id, uint seat)
+        static string Source(HttpContext context, LobbyStore lobby, Guid id, RelaySeatView seat)
         {
             var grant = lobby.MergeFor(context.Request.Headers.Authorization.ToString());
-            if (grant is not null && grant.Game == id && grant.Seat == seat) return "merger";
+            if (grant != null)
+            {
+                if (grant.Game != id || grant.Seat != seat.Id || seat.Prompt != null)
+                    throw new LobbyError(403, "The merger cannot save this seat.");
+                return "merger";
+            }
             if (context.Request.Query["source"].ToString() is not ("" or "player"))
                 throw new LobbyError(403, "Only the merger can file a merger capture.");
             return "player";
@@ -156,6 +161,13 @@ public static class RelayEndpoints
             var game = hub.Games().FirstOrDefault(g => g.Instance == id) ?? throw new LobbyError(404, "This game is no longer on the relay.");
             var seat = game.Seats.FirstOrDefault(s => s.Account == player.Id) ?? throw new LobbyError(403, "You have no seat in this game.");
             return (game, seat);
+        }
+
+        static void PlayerProgress(RelayHub hub, Guid id, RelaySeatView seat, RelayCapture capture)
+        {
+            if (capture.Source != "player") return;
+            if (seat.LiveOnly) hub.SetLiveOnly(id, seat.Account!, false);
+            if (seat.Prompt != null && capture.Kind == "current") hub.PlayerSaved(id, seat.Id, seat.Account!);
         }
 
         static async Task<byte[]> ReadCaptureBody(HttpContext context)
@@ -191,8 +203,8 @@ public static class RelayEndpoints
             var body = await ReadCaptureBody(context);
             try
             {
-                var capture = captures.Store(id, seat.Id, body, Source(context, lobby, id, seat.Id));
-                if (seat.LiveOnly) hub.SetLiveOnly(id, seat.Account!, false);
+                var capture = captures.Store(id, seat.Id, body, Source(context, lobby, id, seat));
+                PlayerProgress(hub, id, seat, capture);
                 return Results.Ok(new { capture.Kind, capture.Consumed });
             }
             catch (InvalidDataException error) { throw new LobbyError(400, "Invalid capture: " + error.Message); }
@@ -211,8 +223,8 @@ public static class RelayEndpoints
                 var latest = captures.Latest(id, seat.Id);
                 if (latest is null || latest.Sha256 != delta.BaseSha256)
                     throw new LobbyError(412, "The server has another capture of this seat; send the whole capture.");
-                var capture = captures.Store(id, seat.Id, delta.Apply(File.ReadAllBytes(latest.Path)), Source(context, lobby, id, seat.Id));
-                if (seat.LiveOnly) hub.SetLiveOnly(id, seat.Account!, false);
+                var capture = captures.Store(id, seat.Id, delta.Apply(File.ReadAllBytes(latest.Path)), Source(context, lobby, id, seat));
+                PlayerProgress(hub, id, seat, capture);
                 return Results.Ok(new { capture.Kind, capture.Consumed });
             }
             catch (InvalidDataException error) { throw new LobbyError(400, "Invalid capture difference: " + error.Message); }
@@ -240,6 +252,8 @@ public static class RelayEndpoints
             if (seat.LiveOnly) throw new LobbyError(409, "Simultaneous turns ended. The old save cannot be continued.");
             if (!seat.Away) throw new LobbyError(409, "Your HotA is already connected to this game.");
             var capture = captures.Latest(id, seat.Id) ?? throw new LobbyError(404, "There is no saved position for your seat yet.");
+            if (seat.Prompt != null && lobby.MergeFor(context.Request.Headers.Authorization.ToString()) != null)
+                throw new LobbyError(409, "Only the player can answer the pending request.");
             NativeResumeImage image;
             try { using var file = File.OpenRead(capture.Path); image = NativeResumeImage.Build(file, capture.Color, relayRejoin: true); }
             catch (InvalidDataException error) { throw new LobbyError(409, "Your saved position cannot be resumed: " + error.Message); }

@@ -12,8 +12,8 @@ namespace hp_lobby_client {
 struct OpenGame { std::string id, name, host; bool started = false, password = false; int players = 0, max_players = 0; };
 // One player of a game: state is Online or Away. away_since is
 // Unix seconds, 0 when unknown. Names are raw HotA bytes.
-struct Seat { std::string name, state; long long away_since = 0; };
-struct MyGame { std::string id, name, seat, state, date; bool started = false; std::vector<Seat> seats; };
+struct Seat { std::string name, state, action; long long away_since = 0; };
+struct MyGame { std::string id, name, seat, state, date, action; bool started = false; std::vector<Seat> seats; };
 struct ChatLine { long long id = 0; std::string name, text; };
 
 struct Snapshot {

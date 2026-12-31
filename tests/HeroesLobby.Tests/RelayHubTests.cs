@@ -288,6 +288,103 @@ public class RelayHubTests
     }
 
     [Fact]
+    public void OnlyTheOwnerCanAnswerABattleAndContinueRemainsAvailableAcrossRestarts()
+    {
+        var directory = TemporaryDirectory();
+        var state = State(directory);
+        try
+        {
+            var (hub, red, blue, redId, blueId) = StartedAccountGame(state);
+            var captures = new RelayCaptures(new ConfigurationBuilder().Build(), NullLogger<RelayCaptures>.Instance);
+            hub.Disconnected(blue);
+            var sentBefore = Delivered(red).Count;
+            Send(hub, red, redId, blueId, Message(GameMessage.BattleStart, redId));
+            Assert.Equal(sentBefore, Delivered(red).Count);
+            var owner = Assert.Single(RelayEndpoints.MyGames("blue-id", hub.Games(), captures));
+            Assert.Equal("Away", owner.State);
+            Assert.Equal("Battle", owner.RequiredAction);
+            var other = Assert.Single(RelayEndpoints.MyGames("red-id", hub.Games(), captures));
+            Assert.Null(other.RequiredAction);
+            Assert.Equal("Battle", other.Seats!.Single(s => s.Name == "Blue").RequiredAction);
+            state.Close();
+            state = State(directory);
+            hub = AccountHub(state);
+            hub.RestoreProgress(captures);
+            Assert.Equal("Battle", Assert.Single(RelayEndpoints.MyGames("blue-id", hub.Games(), captures)).RequiredAction);
+
+            var old = hub.Authenticate;
+            hub.Authenticate = ticket => ticket == "worker" ? new RelayAccount("blue-id", "Blue", Instance, blueId) : old(ticket);
+            FrameWriter Claim() => new FrameWriter(RelayProtocol.Rejoin).U32(3).Str("Game").Str("Blue").U32(1).U32(1);
+            var worker = new Peer("worker"); Hello(hub, worker, "worker");
+            hub.Handle(worker, Body(Claim()));
+            Assert.Equal(RelayProtocol.ErrAccessDenied, worker.ReplyResult(3));
+            var attacker = new Peer("attacker"); Hello(hub, attacker, "red-token");
+            hub.Handle(attacker, Body(Resume(2, Instance, redId, 0, 1, 2)));
+            Assert.Equal(RelayProtocol.Ok, attacker.ReplyResult(2));
+
+            Peer Return()
+            {
+                var player = new Peer("player"); Hello(hub, player, "blue-token");
+                hub.Handle(player, Body(Claim()));
+                Assert.Equal(RelayProtocol.Ok, player.ReplyResult(3));
+                Assert.Equal(blueId, CreatePlayer(hub, player, 4, 0, "Blue"));
+                var reply = player.Of(RelayProtocol.Reply).Last().Reader;
+                reply.U32(); reply.U32(); reply.U32(); reply.U32();
+                Assert.Equal(1u, reply.U32()); // one waiting frame
+                Assert.Equal(0u, reply.U32()); // unanswered even after a failed return
+                Assert.Equal([GameMessage.BattleStart], Delivered(player));
+                hub.Handle(player, Body(new FrameWriter(RelayProtocol.CaughtUp).U32(1)));
+                return player;
+            }
+
+            var back = Return();
+            hub.PlayerSaved(Instance, blueId, "blue-id");
+            hub.Disconnected(back);
+            Assert.Equal("Battle", Assert.Single(RelayEndpoints.MyGames("blue-id", hub.Games(), captures)).RequiredAction);
+            back = Return();
+            Send(hub, back, blueId, redId, Message(GameMessage.BattleStart, blueId, 1));
+            Assert.Equal([GameMessage.BattleStart], Delivered(attacker));
+            Assert.All(hub.Games().Single().Seats, s => Assert.Null(s.Prompt));
+        }
+        finally { state.Close(); if (Directory.Exists(directory)) Directory.Delete(directory, true); }
+    }
+
+    [Fact]
+    public void AWorkerAlreadyConnectedCannotReceiveOrAnswerTheDefendersBattle()
+    {
+        var (hub, red, blue, redId, blueId) = StartedAccountGame();
+        hub.Disconnected(blue);
+        hub.Authenticate = _ => new RelayAccount("blue-id", "Blue", Instance, blueId);
+        var worker = new Peer("worker"); Hello(hub, worker, "job");
+        hub.Handle(worker, Body(new FrameWriter(RelayProtocol.Rejoin).U32(2).Str("Game").Str("Blue").U32(1).U32(1)));
+        CreatePlayer(hub, worker, 3, 0, "Blue");
+        hub.Handle(worker, Body(new FrameWriter(RelayProtocol.CaughtUp).U32(1)));
+        Send(hub, red, redId, blueId, Message(GameMessage.BattleStart, redId));
+        Assert.Empty(Delivered(worker));
+        var before = Delivered(red).Count;
+        Send(hub, worker, blueId, redId, Message(GameMessage.BattleStart, blueId, 1));
+        Assert.Equal(before, Delivered(red).Count);
+        hub.Disconnected(worker);
+        Assert.Equal("Battle", hub.Games().Single().Seats.Single(s => s.Id == blueId).RequiredAction);
+    }
+
+    [Fact]
+    public void LocalWorkerPromptRequiresTheOwnersNextPlayableSave()
+    {
+        var (hub, _, blue, _, blueId) = StartedAccountGame();
+        hub.Disconnected(blue);
+        hub.RequirePlayer(Instance, blueId, 1, battle: false);
+        RelaySeatView Blue() => hub.Games().Single().Seats.Single(s => s.Id == blueId);
+        Assert.Equal("Decision", Blue().RequiredAction);
+        var back = new Peer("player"); Hello(hub, back, "blue-token");
+        hub.Handle(back, Body(Resume(2, Instance, blueId, 0, 1, 1)));
+        hub.PlayerSaved(Instance, blueId, "red-id");
+        Assert.NotNull(Blue().Prompt);
+        hub.PlayerSaved(Instance, blueId, "blue-id");
+        Assert.Null(Blue().Prompt);
+    }
+
+    [Fact]
     public void MergerCanOnlyTakeItsAssignedSeatAndDoesNotAppearAsAPlayer()
     {
         var (hub, red, blue, _, blueId) = StartedAccountGame();

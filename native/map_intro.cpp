@@ -18,6 +18,7 @@ std::atomic<Status> status{Status::Idle};
 std::atomic<std::uint32_t> token{0},calls{0},native_result{0};
 std::atomic<const char*> reason{""};
 thread_local bool inside=false;
+std::uint32_t notice_dialog=0;
 std::uint32_t expected_world=0;int expected_local=-1;WORD expected_date[3]{};ULONGLONG queued_at=0;
 void Error(std::string* out,const char* value) noexcept { if(out)try{*out=value;}catch(...){} }
 bool Read(std::uintptr_t address,void* buffer,SIZE_T size) noexcept {
@@ -33,11 +34,11 @@ bool KnownText(std::uintptr_t address,unsigned length) noexcept {
     for(unsigned i=0;i<166;++i)if(actual[i]!=((Nibble(known_hex[i*2])<<4)|Nibble(known_hex[i*2+1])))return false;
     return true;
 }
-const char* Guard(std::uint32_t& dialog) noexcept {
+const char* Guard(std::uint32_t& dialog, bool notice) noexcept {
     std::uint32_t world=0,wm=0,depth=0,native_dialog=0,vt=0,kind=0,scenario=0,combat=0,combat_state=0;
     int local=-1;WORD date[3]{};
-    if(!hp::Read(0x699538,world)||world!=expected_world||!world||!hp::Read(0x6995a4,local)||local!=expected_local||
-       !hp::Read(world+0x1f63e,date)||std::memcmp(date,expected_date,sizeof date))return "intro_world_owner_or_date_changed";
+    if(!notice&&(!hp::Read(0x699538,world)||world!=expected_world||!world||!hp::Read(0x6995a4,local)||local!=expected_local||
+       !hp::Read(world+0x1f63e,date)||std::memcmp(date,expected_date,sizeof date)))return "intro_world_owner_or_date_changed";
     if(!hp::Read(0x6aad88,depth)||depth!=1||!hp::Read(0x69fc44,scenario)||scenario||
        !hp::Read(0x6992d0,wm)||!wm||!hp::Read(wm+0x54,dialog)||!dialog||
        !hp::Read(0x6995e0,native_dialog)||dialog!=native_dialog||!hp::Read(dialog,vt)||vt!=0x63db40||
@@ -50,11 +51,19 @@ const char* Guard(std::uint32_t& dialog) noexcept {
         if(!hp::Read(item+0x10,id)||!hp::Read(item+4,parent)||parent!=dialog||!hp::Read(item+8,next)||!hp::Read(item,item_vt))return "intro_items_unreadable";
         if(id==1) {
             std::uint32_t text=0,length=0;
-            if(item_vt!=0x642dc0||!hp::Read(item+0x34,text)||!hp::Read(item+0x38,length)||!KnownText(text,length))return "intro_exact_text_mismatch";
+            if(item_vt!=0x642dc0||!hp::Read(item+0x34,text)||!hp::Read(item+0x38,length)||(!notice&&!KnownText(text,length)))return "intro_exact_text_mismatch";
             ++text_count;
         }else if(id==0x7802) {
-            if(!hp::Read(item+0x16,flags)||(flags&6)!=6||(flags&0x20))return "intro_ok_button_inactive";
+            if((notice&&item_vt!=0x63bb54)||!hp::Read(item+0x16,flags)||(flags&6)!=6||(flags&0x20))return "intro_ok_button_inactive";
             ++ok_count;
+        }else if(notice) {
+            // The day and turn announcements contain labels, pictures and
+            // borders. Do not treat extra interactive controls as decorations.
+            const bool image=item_vt==0x63ec48||item_vt==0x63ba94;
+            const bool decoration=(id==0xffff&&(item_vt==0x642dc0||image))||
+                ((id==0x7866||(id>=200&&id<=219))&&image);
+            const bool inactive=id==0x7809&&item_vt==0x63fe30&&hp::Read(item+0x16,flags)&&flags==2;
+            if(!decoration&&!inactive)return "notice_unexpected_control";
         }else if(id!=0x7866&&(id<200||id>213))return "intro_unexpected_control";
         item=next;
     }
@@ -69,7 +78,8 @@ unsigned __stdcall MessageHook(HiHook* chain,Message* message) {
         Message current{};
         if(GetTickCount64()-queued_at>10000) { reason.store("intro_request_expired");status.store(Status::Expired);busy.store(false); }
         else if(message&&hp::Read(reinterpret_cast<std::uintptr_t>(message),current)&&current.command==0) {
-            std::uint32_t dialog=0;const char* failure=Guard(dialog);
+            std::uint32_t dialog=0;const char* failure=Guard(dialog,notice_dialog!=0);
+            if(notice_dialog&&notice_dialog!=dialog)failure="notice_dialog_changed";
             if(failure) { reason.store(failure);status.store(Status::Refused);busy.store(false); }
             else {
                 const Message action{0x200,0xd,0x7802,0,current.x,current.y,0,dialog};SIZE_T written=0;
@@ -104,8 +114,16 @@ bool QueueKnownIntro(const Request& r,std::string* error) noexcept {
     }
     if(lock.test_and_set()) { Error(error,"intro_request_busy");return false; }
     if(busy.load()) {lock.clear();Error(error,"intro_request_busy");return false;}
+    notice_dialog=0;
     expected_world=r.expected_world;expected_local=r.expected_local;expected_date[0]=r.day;expected_date[1]=r.week;expected_date[2]=r.month;
     token.store(r.token);confirmed.store(false);native_result.store(0);reason.store("");queued_at=GetTickCount64();busy.store(true);status.store(Status::Queued);lock.clear();return true;
+}
+bool QueueMergerNotice() noexcept {
+    std::uint32_t dialog=0;
+    if(!installed.load()||Guard(dialog,true)||lock.test_and_set())return false;
+    if(busy.load()){lock.clear();return false;}
+    notice_dialog=dialog;queued_at=GetTickCount64();busy.store(true);status.store(Status::Queued);
+    lock.clear();return true;
 }
 bool CancelQueued() noexcept {
     if(lock.test_and_set())return false;const bool result=status.load()==Status::Queued;

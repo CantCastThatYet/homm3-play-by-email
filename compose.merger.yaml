@@ -11,6 +11,5 @@ services:
         bind:
           create_host_path: false
     environment:
-      Merger__AutoCombat: ${HEROES_POST_AUTO_COMBAT:-false}
       Merger__WarmWorkers: ${HEROES_POST_WARM_WORKERS:-1}
       Merger__ParallelGames: ${HEROES_POST_PARALLEL_GAMES:-1}

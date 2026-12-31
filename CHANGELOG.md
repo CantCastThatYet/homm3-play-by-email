@@ -9,8 +9,8 @@ The release workflow publishes each version's section with its GitHub release.
 - A server with a private, patched HotA installation can advance simultaneous turns
   after everyone finishes, even when everyone has left. Players who leave mid-turn
   keep their seats. The server never ends an unfinished turn for them.
-- Hosts can opt in to Auto Combat for AI attacks against players who already
-  finished their turns. It defaults to off and can result in permanent losses.
+- The game waits for the defender when a battle needs an absent player. The
+  lobby shows who must return. Only the owner can answer the request.
 - Windows and x86-64 Linux merger support, optional prestarted workers and a limit
   on concurrent games. The optional Wine image contains no game data.
 - HTTPS connections use encrypted WebSockets for the in-game lobby and game relay.
@@ -38,8 +38,8 @@ The release workflow publishes each version's section with its GitHub release.
 
 ### Server
 - See [the merger setup](README.md#the-merger) for Windows and Linux configuration.
-  Temporary worker credentials apply to a single game and seat. Auto Combat against
-  an AI attacker requires explicit opt-in and remains experimental.
+  Temporary worker credentials apply to a single game and seat. Workers release
+  the seat for its owner if combat or a player choice appears.
 - `StandIn:*` settings, `PUT /api/relay/games/{id}/turn-limit` and the `LobbyTurnLimit` frame are
   gone. `GET /api/relay` returns only the port. Patches up to 0.1.6 still work with this server;
   their Turn limit button does nothing.

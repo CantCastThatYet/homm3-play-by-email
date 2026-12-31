@@ -2,7 +2,7 @@
 
 A native desktop companion for self-hosted Heroes III communities. Written in C# with Avalonia, ASP.NET Core, SignalR, and SQLite on .NET 10.
 
-**Heroes Post lets you play HotA multiplayer on your own server.** Players can leave and return during simultaneous turns. With the optional [merger](#the-merger) installed, the day can advance even if everyone has closed HotA. Every human must finish their own turn. The server never plays an unfinished turn for them.
+**Heroes Post lets you play HotA multiplayer on your own server.** Players can leave and return during simultaneous turns. With the optional [merger](#the-merger) installed, the day can advance even if everyone has closed HotA. Every human must finish their own turn. If a battle or decision needs you, the game waits for you. Open your games in the lobby and press **Continue**.
 
 Wait for the **Turn ended and saved** message before closing. Mid-turn saves are periodic, so closing immediately after a move can lose that move. If HotA switches to sequential turns, stay connected and use its multiplayer saves. Offline PvP and restoring sequential turns are unsupported. See [tested scenarios and limits](docs/relay-transport.md#the-merger).
 
@@ -71,10 +71,9 @@ Configuration can be supplied through environment variables:
 | `Merger__Game` | A HotA folder with the patch installed, on the server's machine: the merger changes the day for players who have left (below). Unset: no merger |
 | `Merger__Server` | The URL the merger's HotA reaches this server at; default: the first listening address |
 | `Merger__Launcher` | A command to run the merger's HotA through, such as `wine`; default: none |
-| `Merger__TimeoutSeconds` | Maximum duration per assignment in seconds, default 900 |
+| `Merger__TimeoutSeconds` | Seconds of processing per assignment, excluding time waiting for a remote defender. Default 900 |
 | `Merger__WarmWorkers` | Engines to start before they are needed, default 0 on Windows and 1 in the merger image |
 | `Merger__ParallelGames` | Concurrent games changing days, default 1, maximum 8 |
-| `Merger__AutoCombat` | Opt in to HotA resolving AI attacks on completed turns, default false |
 | `Relay__ArchiveAfterDays` | Archive started games after all players have been away this many days, disabled by default |
 
 ### The merger
@@ -88,11 +87,13 @@ export HEROES_POST_GAME=/srv/private/patched-hota
 docker compose -f compose.yaml -f compose.merger.yaml up -d --build
 ```
 
-The Compose override accepts `HEROES_POST_WARM_WORKERS`, `HEROES_POST_PARALLEL_GAMES` and `HEROES_POST_AUTO_COMBAT`. Use both Compose files for subsequent operations. Run one server per database and back up the data volume while stopped, or use a SQLite backup with the matching relay files.
+The Compose override accepts `HEROES_POST_WARM_WORKERS` and `HEROES_POST_PARALLEL_GAMES`. Use both Compose files for subsequent operations. Run one server per database and back up the data volume while stopped, or use a SQLite backup with the matching relay files.
 
-Each idle engine waits at the main menu. An assignment gives it a temporary sign-in for one game and seat. It resumes the completed turn, processes the waiting messages and exits. The last player runs the AI and the first opens the new day. The server saves the AI result once so returning players do not reroll it. Budget for two engines per active game, plus any extra battle defenders. Each assignment uses a fresh process.
+Each idle engine waits at the main menu. An assignment gives it a temporary sign-in for one game and seat. It resumes the completed turn, processes the waiting messages and exits. The last player runs the AI and the first opens the new day. The server saves the AI result once so returning players do not reroll it. Budget for two engines per active game and one additional engine per slot while waiting for a human defender. Each assignment uses a fresh process.
 
-**AI attacks** can require the defender to return. Enable Auto Combat only if your group wants HotA to resolve those battles, including possible losses. This experimental option applies during AI turns after End Turn. It does not resolve fights between humans. Leave it off for manual decisions. The Wine entrypoint sets the corresponding Quick Combat preference. On Windows, check the dedicated game's preferences separately.
+**Battles and decisions.** Only the player can defend their seat. The server holds a battle request until the defender replies, even after End Turn. The lobby identifies whose input is needed. Press **Continue** to return. Notifications appear in the game and lobby. Keep the server and attacking game running while waiting. The server does not save a live battle in progress.
+
+The merger can acknowledge a recognized information screen with a single OK button. It yields to the player if its own seat enters combat or a choice appears. Disable Quick Combat in the dedicated Windows installation. The Wine container disables it in its private copy.
 
 ## Account recovery and game cleanup
 

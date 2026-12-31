@@ -24,6 +24,9 @@ when all players are offline. When simultaneous turns end, stay online and use
 HotA's own multiplayer saves. Use an HTTPS server for encrypted game traffic.
 Upgrade the server before installing the new client.
 
+Only you decide how to defend your seat. If a battle or choice needs you, the
+game waits. Check your games in the lobby and press Continue to take control.
+
 The manual ZIP includes an optional PowerShell helper. Save a private recovery
 code before you need it. Replace the server address and name in this example.
   .\HeroesPost-Account.ps1 -Server https://example.org -Name Alice -Action RecoveryCode
@@ -60,6 +63,9 @@ Heroes Post добавляет кнопку на экран сетевой иг�
 следующий день, даже если все вышли. Когда одновременные ходы заканчиваются,
 оставайтесь в игре и используйте сетевые сохранения HotA. Для шифрования
 используйте сервер HTTPS. Сначала обновите сервер, затем мод.
+
+Только вы решаете, как защищаться в бою. Если требуется ваше решение, игра
+ждёт вас. Откройте список своих игр в лобби и нажмите Continue.
 
 В ZIP есть скрипт PowerShell для управления учётной записью. Заранее сохраните
 код восстановления в надёжном месте. Укажите свой сервер и имя игрока.

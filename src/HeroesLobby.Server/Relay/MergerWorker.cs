@@ -2,6 +2,8 @@ using System.Diagnostics;
 
 namespace HeroesLobby.Server.Relay;
 
+internal enum WorkerState { Running, Waiting, Release }
+
 /// <summary>
 /// A fresh engine, optionally booted before a day change. It waits at the main menu without
 /// a player identity. Only its private directory receives the assignment and one-run sign-in.
@@ -9,6 +11,8 @@ namespace HeroesLobby.Server.Relay;
 /// </summary>
 internal sealed class MergerWorker : IDisposable
 {
+    // Matching handoff codes from native/seat_keeper.cpp.
+    internal const int Battle = 5, Decision = 6;
     private readonly string profile;
     private readonly string server;
     private readonly Process process;
@@ -18,6 +22,17 @@ internal sealed class MergerWorker : IDisposable
 
     public MergerWorker(string game, string launcher, string server, ILogger logger)
     {
+        if (OperatingSystem.IsWindows())
+        {
+            // Never change the local user's game settings. Refuse an installation
+            // that would resolve battles before the patch can yield to the player.
+            using var machine = Microsoft.Win32.RegistryKey.OpenBaseKey(Microsoft.Win32.RegistryHive.LocalMachine, Microsoft.Win32.RegistryView.Registry32);
+            using var settings = machine.OpenSubKey(@"SOFTWARE\New World Computing\Heroes of Might and Magic® III\1.0");
+            var ini = Path.Combine(game, "_HD3_Data", "Settings", "hota.ini");
+            if (settings?.GetValue("Quick Combat") is int quick && quick != 0 ||
+                File.ReadLines(ini).Any(QuickCombatEnabled))
+                throw new InvalidOperationException("Disable Quick Combat in the dedicated HotA installation before starting a merger.");
+        }
         this.server = server;
         this.logger = logger;
         profile = Directory.CreateTempSubdirectory("heroes-post-").FullName;
@@ -39,16 +54,37 @@ internal sealed class MergerWorker : IDisposable
         catch { Directory.Delete(profile); throw; }
     }
 
-    public async Task<int> Assign(Guid instance, string token, string name, bool autoCombat, bool defending, TimeSpan timeout, CancellationToken stop)
+    private static bool QuickCombatEnabled(string line)
+    {
+        var parts = line.Split('=', 2);
+        return parts.Length == 2 && parts[0].Trim() is "<HD.QuickCombat>" or "<Quick Combat>" &&
+            parts[1].TrimStart().StartsWith('1');
+    }
+
+    public async Task<int> Assign(Guid instance, string token, string name, TimeSpan timeout, Func<WorkerState> status, CancellationToken stop)
     {
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(stop);
         limit.CancelAfter(timeout);
         await File.WriteAllTextAsync(Path.Combine(profile, "accounts.ini"), $"{server}\t{token}\t{name}\n", limit.Token);
         var job = Path.Combine(profile, "job");
-        var mode = !autoCombat ? "manual" : defending ? "defend" : "ai";
-        await File.WriteAllTextAsync(job + ".pending", $"{instance}\n{mode}\n", limit.Token);
+        await File.WriteAllTextAsync(job + ".pending", $"{instance}\n", limit.Token);
         File.Move(job + ".pending", job);
-        await process.WaitForExitAsync(limit.Token);
+        // A waiting opponent must stay connected until the player returns.
+        // The assignment watchdog only charges time spent doing engine work.
+        limit.CancelAfter(Timeout.InfiniteTimeSpan);
+        var exit = process.WaitForExitAsync(stop);
+        var elapsed = Stopwatch.StartNew();
+        while (!exit.IsCompleted)
+        {
+            var state = status();
+            if (state == WorkerState.Release) return 0; // Dispose stops this worker.
+            if (state == WorkerState.Waiting) elapsed.Stop();
+            else elapsed.Start();
+            if (elapsed.Elapsed >= timeout) throw new TimeoutException("Day change timed out.");
+            await Task.WhenAny(exit, Task.Delay(TimeSpan.FromSeconds(1), stop));
+            stop.ThrowIfCancellationRequested();
+        }
+        await exit;
         return process.ExitCode;
     }
 

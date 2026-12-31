@@ -22,15 +22,12 @@ public sealed class MergerService(IConfiguration config, RelayHub hub, RelayCapt
     private readonly string server = (config["Merger:Server"] ?? (config["urls"] ?? "http://127.0.0.1:5080").Split(';')[0].Replace("://0.0.0.0:", "://127.0.0.1:")).TrimEnd('/');
     private readonly TimeSpan timeout = TimeSpan.FromSeconds(int.TryParse(config["Merger:TimeoutSeconds"], out var seconds) ? seconds : 900);
     private readonly int parallelGames = Math.Clamp(config.GetValue("Merger:ParallelGames", 1), 1, 8);
-    private readonly bool autoCombat = config.GetValue("Merger:AutoCombat", false);
     private readonly int warmCount = Math.Clamp(config.GetValue("Merger:WarmWorkers", 0), 0, 16);
     // All scheduling state belongs to the event loop. Producers only signal a rescan.
     private readonly SemaphoreSlim wake = new(0, 1);
     private readonly Dictionary<(Guid Game, uint Seat), (DateTimeOffset Retry, int Failures)> attempts = [];
     private readonly Dictionary<(Guid Game, uint Seat), Task<bool>> running = [];
     private readonly Queue<MergerWorker> idle = new();
-    // Each AI defender must stay connected until the new day can be saved.
-    private readonly HashSet<(Guid Game, uint Seat)> defenders = [];
 
     private void Signal()
     {
@@ -44,24 +41,28 @@ public sealed class MergerService(IConfiguration config, RelayHub hub, RelayCapt
     /// player, with the new day waiting to be taken and announced (DayWaiting). A seat whose player
     /// saw the frames before leaving did its part live.
     /// </summary>
-    public static List<(RelayGameView Game, RelaySeatView Seat)> Pending(IEnumerable<RelayGameView> games, Func<Guid, uint, RelayCapture?> latest, bool autoCombat = false) =>
-        games.Where(g => g.Started).SelectMany(g =>
+    public static List<(RelayGameView Game, RelaySeatView Seat)> Pending(IEnumerable<RelayGameView> games, Func<Guid, uint, RelayCapture?> latest) =>
+        games.Where(g => g.Started && g.Seats.All(s => s.Prompt == null)).SelectMany(g =>
         {
             var seats = g.Seats.Select(s => (Seat: s, Capture: latest(g.Instance, s.Id))).ToList();
             var today = seats.Where(x => x.Capture is not null).Select(x => (x.Capture!.Month, x.Capture.Week, x.Capture.Day)).DefaultIfEmpty().Max();
             var first = g.Seats.Count == 0 ? 0 : g.Seats.Min(s => s.Colour);
-            return seats.Where(x => x.Seat.Away && !x.Seat.LiveOnly && x.Seat.Account is not null && (x.Seat.BattleWaiting ? autoCombat : x.Seat.MustAct || x.Seat.DayWaiting && x.Seat.Colour == first) &&
+            return seats.Where(x => x.Seat.Away && !x.Seat.LiveOnly && x.Seat.Account is not null && (x.Seat.MustAct || x.Seat.DayWaiting && x.Seat.Colour == first) &&
                     x.Capture is { Kind: "completion" } c && (c.Month, c.Week, c.Day) == today)
                 .Select(x => (g, x.Seat));
         }).ToList();
 
     // The first seat must be able to announce a day while the last seat is waiting for it.
     // Reserve two slots per in-flight game so two unrelated games cannot exhaust the pool.
-    public static bool CanStart(Guid gameId, IEnumerable<Guid> active, int limit, int defending = 0)
+    public static bool CanStart(Guid gameId, IEnumerable<Guid> active, int limit, IEnumerable<Guid>? waiting = null)
     {
         var groups = active.GroupBy(g => g).ToList();
         var own = groups.FirstOrDefault(g => g.Key == gameId);
-        return own is null ? groups.Count < limit : own.Count() < 2 + defending;
+        if (own != null) return own.Count() < 2;
+        // A game parked on a defender can hold one engine for a long time.
+        // Allow at most one such extra engine per configured game slot.
+        var parked = groups.Where(g => g.Count() == 1).Select(g => g.Key).Intersect(waiting ?? []).Take(limit).Count();
+        return groups.Count - parked < limit;
     }
 
     protected override async Task ExecuteAsync(CancellationToken stop)
@@ -106,7 +107,6 @@ public sealed class MergerService(IConfiguration config, RelayHub hub, RelayCapt
         foreach (var (key, task) in running.Where(pair => pair.Value.IsCompleted).ToArray())
         {
             running.Remove(key);
-            defenders.Remove(key);
             if (await task) attempts.Remove(key);
             else
             {
@@ -127,18 +127,19 @@ public sealed class MergerService(IConfiguration config, RelayHub hub, RelayCapt
             }
         }
 
-        var pending = Pending(hub.Games(), captures.Latest, autoCombat);
+        var games = hub.Games();
+        var pending = Pending(games, captures.Latest);
+        var waiting = games.Where(g => g.Seats.Any(s => s.Prompt?.Opponent is { } id && running.ContainsKey((g.Instance, id))))
+            .Select(g => g.Instance).ToHashSet();
         foreach (var key in attempts.Keys.Where(k => !pending.Any(p => (p.Game.Instance, p.Seat.Id) == k)).ToList()) attempts.Remove(key);
         foreach (var (g, seat) in pending.OrderByDescending(p => p.Seat.DayWaiting))
         {
             var key = (g.Instance, seat.Id);
-            var defending = defenders.Count(k => k.Game == g.Instance) + (seat.BattleWaiting ? 1 : 0);
             if (running.ContainsKey(key) || attempts.GetValueOrDefault(key).Retry > now ||
-                !CanStart(g.Instance, running.Keys.Select(k => k.Game), parallelGames, defending)) continue;
+                !CanStart(g.Instance, running.Keys.Select(k => k.Game), parallelGames, waiting)) continue;
             var worker = idle.TryDequeue(out var ready) ? ready : null;
             var task = RunAsync(g, seat, worker, stop);
             running.Add(key, task);
-            if (seat.BattleWaiting) defenders.Add(key);
             _ = task.ContinueWith(_ => Signal(), CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
         }
 
@@ -160,7 +161,14 @@ public sealed class MergerService(IConfiguration config, RelayHub hub, RelayCapt
             logger.LogInformation("Merger taking seat {Seat:x8} in {Game}, warm={Warm}", seat.Id, g.Instance, warm);
             token = lobby.BeginMerge(seat.Account!, g.Instance, seat.Id);
             var player = lobby.Authenticate("Bearer " + token);
-            var code = await worker.Assign(g.Instance, token, player.DisplayName, autoCombat, seat.BattleWaiting, timeout, stop);
+            var code = await worker.Assign(g.Instance, token, player.DisplayName, timeout,
+                () => hub.WorkerStatus(g.Instance, seat.Id), stop);
+            if (code is MergerWorker.Battle or MergerWorker.Decision)
+            {
+                hub.RequirePlayer(g.Instance, seat.Id, seat.Heard, code == MergerWorker.Battle);
+                logger.LogInformation("Day change paused for the player in seat {Seat:x8} of {Game}", seat.Id, g.Instance);
+                return true;
+            }
             var after = captures.Latest(g.Instance, seat.Id);
             var saved = after is { Source: "merger" } && (before is null || after.Stored > before.Stored);
             if (code != 0)

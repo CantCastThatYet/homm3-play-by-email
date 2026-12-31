@@ -28,11 +28,11 @@ public record GameInfo(string Id, string Name, string MapName, int Capacity, str
 
 /// <summary>The game relay (GET /api/relay).</summary>
 public sealed record RelayServerInfo(int Port);
-/// <summary>A relay game in which the player has a seat. State: Lobby, Playing or Away. Seats: every player in it.</summary>
+/// <summary>A relay game in which the player has a seat. RequiredAction indicates a Battle or Decision waiting for the owner.</summary>
 public sealed record RelayGameInfo(Guid Id, string Name, bool Started, string Seat, uint SeatId, string State,
-    int LiveClients, string? CaptureKind, string? CaptureDate, string[] Players, List<RelaySeatInfo>? Seats = null);
+    int LiveClients, string? CaptureKind, string? CaptureDate, string[] Players, List<RelaySeatInfo>? Seats = null, string? RequiredAction = null);
 /// <summary>One player of a relay game. State: Online (their HotA is connected), or Away (seat kept, since Since).</summary>
-public sealed record RelaySeatInfo(string Name, string State, DateTimeOffset? Since);
+public sealed record RelaySeatInfo(string Name, string State, DateTimeOffset? Since, string? RequiredAction = null);
 /// <summary>A seat handed back to its player: resume the latest capture and rejoin as this seat.</summary>
 public sealed record RelayClaim(Guid Id, string Session, string Seat, int Color, string Kind, string MapFile, uint? SeatId = null);
 /// <summary>A relay game anyone on the server can see. Name and Host are HotA's session name halves (Latin-1 bytes).</summary>

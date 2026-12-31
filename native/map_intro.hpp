@@ -23,6 +23,9 @@ bool Uninstall(std::string* error=nullptr) noexcept;
 // Only the observed166-byte Judgement Day Russian intro is recognized. No
 // arbitrary dialog text, pointer, button or native function comes from IPC.
 bool QueueKnownIntro(const Request&,std::string* error=nullptr) noexcept;
+// For a dedicated day-change worker only. Requires an informational message
+// with a single OK control and validates it again on the game's thread.
+bool QueueMergerNotice() noexcept;
 bool CancelQueued() noexcept;
 Snapshot GetSnapshot() noexcept;
 const char* StatusName(Status) noexcept;

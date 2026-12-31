@@ -19,6 +19,9 @@ public sealed record RelayGameRow(RelayGameInfo Game, bool HotaRunning)
         "Merging" => "The server is changing the day. Continue will be available when it finishes.",
         "LiveOnly" => "Simultaneous turns ended. Use the game's multiplayer save to return.",
         _ when Game.CaptureKind is null => "You are away, and nothing of your seat is saved yet.",
+        _ when Game.RequiredAction == "Battle" => "You are under attack. Continue to defend.",
+        _ when Game.RequiredAction == "Decision" => "The game is waiting for your decision. Press Continue.",
+        _ when Game.Seats?.FirstOrDefault(s => s.RequiredAction != null) is { } other => $"Waiting for {other.Name} to return.",
         _ => "You are away. Continue takes your seat back.",
     };
     // CaptureDate is month/week/day.
@@ -26,7 +29,7 @@ public sealed record RelayGameRow(RelayGameInfo Game, bool HotaRunning)
         ? $"Saved on the server: month {month}, week {week}, day {day}" + (Game.CaptureKind == "completion" ? ", turn ended" : "")
         : "Nothing saved yet";
     public bool CanContinue => !HotaRunning && Game.Started && Game.State == "Away" && Game.CaptureKind is not null;
-    public string Key => $"{Game.Id}|{Game.State}|{Game.CaptureKind}|{Game.CaptureDate}|{Game.LiveClients}|{string.Join(",", Game.Players)}|{HotaRunning}";
+    public string Key => $"{Game.Id}|{Game.State}|{Game.RequiredAction}|{Game.Seats?.FirstOrDefault(s => s.RequiredAction != null)?.Name}|{Game.CaptureKind}|{Game.CaptureDate}|{Game.LiveClients}|{string.Join(",", Game.Players)}|{HotaRunning}";
 }
 
 public partial class MainWindow : Window
