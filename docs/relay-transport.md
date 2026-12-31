@@ -409,6 +409,55 @@ it sat at "Sending Data 67%" until the error dialog, with them it went on to day
 map ready. For the replay to reach the engine as new, the seat's `Heard` had to equal the
 capture's `relay_consumed`; the catch-up otherwise discards the resumed game's answers.
 
+The last human in the chain cannot be given that day change as a replay, checked 2026-10-28 in
+four runs: fed the merger's AI actions and world as the relay would replay them, its engine
+ignores them and stays on day 1 without the AI's current-player announcement, and with it HD
+releases its hold and the engine computes the AI turns itself and sends its own new day. The
+engine has no "who computes the AI" flag: each client runs the turn loop only to the next human,
+hands the world over and waits, re-enacting AI messages, until a world arrives; the last human
+has no next human, so its loop runs on through the AI and the new day. A merger that changed the
+day for an absent last player must therefore leave a capture of that seat at the new day, which
+the player resumes from. Showing that player the AI turns would take a patch that puts the client
+into the same handoff wait instead of releasing the loop.
+
+### The merger
+
+Checked 2026-10-28 with two players, both orders, locally (server, both players and the merger's
+HotA on one PC). The server's `MergerService` watches the relay's seats; the patch's merge mode
+(`seat_keeper.cpp` `MergeRun`, started by `HEROESPOST_MERGE=<game id>` with a server-minted
+sign-in of the seat's player in `HEROES_POST_PROFILE`) takes the seat as Continue would, waits
+for the engine to do its part and quits with a code the server reads.
+
+What HD needs, found on the way:
+
+- A player who is done sends its world to the next in the chain only after that one answers
+  "ready" (0x8A2 code 0x1002 answered by 0x1003). The relay answers for an away seat whose
+  latest capture is an End Turn (`RelayHub.ForAwaySeat`), so the world lands in the seat's log.
+- The first participant, on taking a new day, sends 0x8A2/0xd, a 243-byte 0x8A2/0x1006 roster
+  that differs every day, 0x3F8 and 0x8A2/0xd. Until a later client receives these, its engine
+  stays with the first player as current player and HD's day counter at the old day: a capture
+  then is inconsistent (`resume_st_date_or_hero_count_mismatch` on resume), and the client is not
+  on its turn. So an away first player gets a merger run too, which takes the day, announces it
+  and quits without capturing.
+- A seat is captured from the merger only when it is the chain's last (HD role 1) and changed
+  the day, and only once the first player's announcement has set its day; the merger waits up to
+  eight minutes for it. Every other seat keeps its End Turn capture: on Continue the relay replays
+  the frames the merger took as heard, the engine re-enacts the AI turns and takes the new day,
+  and its own answers are discarded.
+- The merger ends its run three seconds after its engine sent a world, so that a non-last seat
+  does not also take a new day sent straight back by a live last player; when it does anyway,
+  it still quits without capturing.
+
+The server's rule (`MergerService.Pending`): the seat is away, its player's account is known, its
+latest capture is an End Turn of the game's current day (the latest day any seat was captured at),
+and either frames it has not heard need its engine (`RelaySeatView.MustAct`: a world from a lower
+colour, or a "done" from a higher one) or it is the first participant with a new day waiting
+(`DayWaiting`). Two runs may go at once. Failed runs back off (2, 4, 8 ... 60 minutes).
+
+Not covered yet: three or more players; a battle against the away player's hero during the AI
+turns (the merger's HotA should have quick combat on); the merger on Linux through Wine; the
+merger's HotA is started again for every run (about 45 seconds each).
+
 ### Seat saving in the patch
 
 `native/seat_keeper.cpp` does what the app's `SeatKeeper` did, inside the game:

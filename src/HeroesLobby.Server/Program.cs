@@ -14,6 +14,7 @@ builder.Services.AddSingleton<RelayHub>();
 builder.Services.AddSingleton<RelayServer>();
 builder.Services.AddHostedService(services => services.GetRequiredService<RelayServer>());
 builder.Services.AddSingleton<RelayCaptures>();
+builder.Services.AddHostedService<MergerService>();
 builder.Services.AddSingleton<RelayChat>();
 builder.Services.AddSingleton<RelayLobbyFeed>();
 builder.Services.AddSignalR(options => options.MaximumReceiveMessageSize = 4096);
@@ -36,6 +37,8 @@ app.Services.GetRequiredService<RelayHub>().Authenticate = ticket =>
     try { var player = lobbyStore.Authenticate("Bearer " + ticket); return new RelayAccount(player.Id, player.DisplayName); }
     catch (LobbyError) { return null; }
 };
+// The relay answers for an away seat whose player ended the turn before leaving.
+app.Services.GetRequiredService<RelayHub>().SeatDone = (game, seat) => app.Services.GetRequiredService<RelayCaptures>().Latest(game, seat) is { Kind: "completion" };
 app.Use(async (context, next) =>
 {
     try { await next(context); }

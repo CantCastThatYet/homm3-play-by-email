@@ -137,6 +137,34 @@ public sealed partial class LobbyStore
         return new(player, command.ExecuteScalar() as string);
     }
 
+    /// <summary>A sign-in for the server's own use of an account: the merger takes a seat as its player. Revoke it afterwards.</summary>
+    public async Task<string> IssueToken(string playerId)
+    {
+        await writeGate.WaitAsync();
+        try
+        {
+            using var db = Open(); using var tx = db.BeginTransaction();
+            var token = AddToken(db, tx, playerId);
+            tx.Commit();
+            return token;
+        }
+        finally { writeGate.Release(); }
+    }
+
+    public async Task RevokeToken(string token)
+    {
+        await writeGate.WaitAsync();
+        try
+        {
+            using var db = Open();
+            using var command = db.CreateCommand();
+            command.CommandText = "DELETE FROM tokens WHERE token_hash=$hash";
+            command.Parameters.AddWithValue("$hash", TokenHash(token));
+            command.ExecuteNonQuery();
+        }
+        finally { writeGate.Release(); }
+    }
+
     private static string AddToken(SqliteConnection db, SqliteTransaction tx, string playerId)
     {
         var token = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));

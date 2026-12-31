@@ -208,6 +208,7 @@ std::string Hex(DWORD v) { char b[16]; std::snprintf(b, sizeof b, "%08lx", stati
 
 // -------------------------------------------------------------- statistics
 std::atomic<std::uint32_t> statSent{0};
+std::atomic<unsigned> statWorldsSent{0};   // world transfers this seat's engine completed (0x3EB)
 std::atomic<unsigned> statDelivered{0}, statSystem{0}, statObjects{0};
 std::atomic<bool> statConnected{false}, statOpen{false};
 std::atomic<std::uint32_t> statConsumed{0};
@@ -454,6 +455,7 @@ public:
         if (!data && size) return DPERR_INVALIDPARAMS;
         if (!open) return DPERR_NOCONNECTION;
         { std::lock_guard<std::mutex> lock(mutex); auto it = entities.find(from); if (it == entities.end() || !it->second.local) return DPERR_INVALIDPLAYER; }
+        if (size >= 12) { std::uint32_t id = 0; std::memcpy(&id, static_cast<const char*>(data) + 8, 4); if (id == 0x3EB) ++statWorldsSent; }
         Writer w(C_SEND); w.u32(from).u32(to).u32(flags).blob(data, size);
         auto frame = w.Finish();
         // Kept until the relay may have it: after a dropped connection the relay says how many of
@@ -1208,6 +1210,7 @@ std::string GameTicket() { if (!InGame()) return {}; return CurrentConfig().tick
 unsigned ReconnectCount() noexcept { return statReconnects.load(); }
 std::uint32_t ConsumedCount() noexcept { return statConsumed.load(); }
 std::uint32_t SentCount() noexcept { return statSent.load(); }
+unsigned WorldsSent() noexcept { return statWorldsSent.load(); }
 void ReleaseGameMessages() noexcept { holdGameMessages = false; }
 bool CatchingUp() noexcept { return statCatchingUp.load(); }
 bool RejoinPlayerName(std::uint32_t id, std::string& name) {
@@ -1235,7 +1238,7 @@ std::string StatusJson() {
       << ",\"rejoinSeat\":" << hp::Json(config.rejoin_seat) << ",\"consumed\":" << statConsumed.load()
       << ",\"sent\":" << statSent.load() << ",\"delivered\":" << statDelivered.load() << ",\"system\":" << statSystem.load()
       << ",\"reconnecting\":" << (statReconnecting.load() ? "true" : "false") << ",\"reconnects\":" << statReconnects.load()
-      << ",\"generation\":" << statGeneration.load()
+      << ",\"generation\":" << statGeneration.load() << ",\"worldsSent\":" << statWorldsSent.load()
       << ",\"error\":" << hp::Json(error) << '}';
     return o.str();
 }

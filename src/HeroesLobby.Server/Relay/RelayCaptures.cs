@@ -110,6 +110,14 @@ public static class RelayEndpoints
     public static void MapRelayEndpoints(this WebApplication app)
     {
         static PlayerInfo Who(HttpContext context, LobbyStore lobby) => lobby.Authenticate(context.Request.Headers.Authorization.ToString());
+        // Who made the capture: the player's HotA, or the server's merger acting for the player.
+        static string Source(HttpContext context)
+        {
+            var source = context.Request.Query["source"].ToString();
+            if (source.Length == 0) return "player";
+            if (source.Length > 16 || !source.All(char.IsAsciiLetterLower)) throw new LobbyError(400, "Invalid capture source.");
+            return source;
+        }
         static (RelayGameView Game, RelaySeatView Seat) Mine(RelayHub hub, Guid id, PlayerInfo player)
         {
             var game = hub.Games().FirstOrDefault(g => g.Instance == id) ?? throw new LobbyError(404, "This game is no longer on the relay.");
@@ -130,7 +138,7 @@ public static class RelayEndpoints
             var (_, seat) = Mine(hub, id, player);
             using var body = new MemoryStream();
             await context.Request.Body.CopyToAsync(body, context.RequestAborted);
-            try { var capture = captures.Store(id, seat.Id, body.ToArray(), "player"); return Results.Ok(new { capture.Kind, capture.Consumed }); }
+            try { var capture = captures.Store(id, seat.Id, body.ToArray(), Source(context)); return Results.Ok(new { capture.Kind, capture.Consumed }); }
             catch (InvalidDataException error) { throw new LobbyError(400, "Invalid capture: " + error.Message); }
         });
 
@@ -148,7 +156,7 @@ public static class RelayEndpoints
                 var latest = captures.Latest(id, seat.Id);
                 if (latest is null || latest.Sha256 != delta.BaseSha256)
                     throw new LobbyError(412, "The server has another capture of this seat; send the whole capture.");
-                var capture = captures.Store(id, seat.Id, delta.Apply(File.ReadAllBytes(latest.Path)), "player");
+                var capture = captures.Store(id, seat.Id, delta.Apply(File.ReadAllBytes(latest.Path)), Source(context));
                 return Results.Ok(new { capture.Kind, capture.Consumed });
             }
             catch (InvalidDataException error) { throw new LobbyError(400, "Invalid capture difference: " + error.Message); }

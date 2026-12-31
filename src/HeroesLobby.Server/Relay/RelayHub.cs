@@ -73,7 +73,13 @@ public sealed class RelaySession
 /// <summary>Who a relay client is, from its Hello ticket.</summary>
 public sealed record RelayAccount(string Id, string Name);
 
-public sealed record RelaySeatView(uint Id, string Name, string? Account, bool Away, DateTimeOffset? AwaySince, int Delivered, int Sent);
+/// <summary>
+/// Heard: how many of the Delivered frames a process of the player's has taken (RelayEntity.Heard).
+/// Colour: the engine's player colour in the seat. MustAct: frames the seat has not heard need its
+/// engine before the others can go on; DayWaiting: a new day it has not heard (RelayHub.Waiting).
+/// </summary>
+public sealed record RelaySeatView(uint Id, string Name, string? Account, bool Away, DateTimeOffset? AwaySince, int Delivered, int Sent,
+    int Heard = 0, uint Colour = 0, bool MustAct = false, bool DayWaiting = false);
 public sealed record RelayGameView(Guid Instance, string Name, bool Started, int LiveClients, IReadOnlyList<RelaySeatView> Seats,
     uint MaxPlayers = 0, bool Password = false);
 
@@ -91,6 +97,8 @@ public sealed class RelayHub
 
     /// <summary>Resolves a Hello ticket; null for an unknown or missing ticket.</summary>
     public Func<string, RelayAccount?> Authenticate { get; set; } = _ => null;
+    /// <summary>Whether the seat's player ended the turn before leaving (its latest capture is an End Turn); set by the host.</summary>
+    public Func<Guid, uint, bool> SeatDone { get; set; } = (_, _) => false;
     private readonly Dictionary<IRelayPeer, RelayAccount> accounts = [];
     private readonly string? journalDirectory;
     private readonly object gate = new();
@@ -124,10 +132,39 @@ public sealed class RelayHub
     {
         lock (gate)
             return sessions.Select(s => new RelayGameView(s.Info.Instance, s.Info.Name, s.Started, s.Peers.Count,
-                s.Entities.Values.Where(e => !e.Group).Select(e => new RelaySeatView(e.Id, e.Short, e.Account, e.Owner is AwaySeat,
-                    e.AwaySince, e.Delivered.Count, e.Sent)).ToList(),
+                s.Entities.Values.Where(e => !e.Group).Select(e =>
+                {
+                    var (mustAct, dayWaiting) = Waiting(e);
+                    return new RelaySeatView(e.Id, e.Short, e.Account, e.Owner is AwaySeat, e.AwaySince, e.Delivered.Count, e.Sent, e.Heard, e.Colour, mustAct, dayWaiting);
+                }).ToList(),
                 s.Info.MaxPlayers, s.Info.Password.Length > 0)).ToList();
     }
+
+    /// <summary>
+    /// What the frames the seat has not heard ask of it. HD's simultaneous turns move along the
+    /// colour chain. MustAct: a world from a lower colour is the predecessor's turn, which this
+    /// seat merges and passes on (the last seat runs the AI and the new day on it), and a "done"
+    /// (0x1001) from a higher colour asks this seat, if it is done, to send its own world; the
+    /// others cannot go on without it. DayWaiting: a world from a higher colour is the new day,
+    /// which the player's own HotA takes on its return, AI turns replayed; the first player's
+    /// HotA also announces the day to the others, who need that to start theirs.
+    /// </summary>
+    public static (bool MustAct, bool DayWaiting) Waiting(RelayEntity seat)
+    {
+        bool mustAct = false, dayWaiting = false;
+        for (var i = Math.Max(0, seat.Heard); i < seat.Delivered.Count; i++)
+        {
+            var frame = seat.Delivered[i];
+            // Deliver frame: u32 length, u16 type, u32 from, u32 to, u32 blob length, then the engine message (sender colour, id at +8, code at +0x18).
+            if (frame.Length < 46) continue;
+            var sender = BitConverter.ToUInt32(frame, 18); var id = BitConverter.ToUInt32(frame, 26); var code = BitConverter.ToUInt32(frame, 42);
+            if (id == GameMessage.LoadGame && sender < seat.Colour) mustAct = true;
+            if (id == GameMessage.Simultaneous && code == GameMessage.Done && sender > seat.Colour) mustAct = true;
+            if (id == GameMessage.LoadGame && sender > seat.Colour) dayWaiting = true;
+        }
+        return (mustAct, dayWaiting);
+    }
+    public static bool MustAct(RelayEntity seat) => Waiting(seat).MustAct;
 
     public void Handle(IRelayPeer peer, byte[] frame)
     {
@@ -437,6 +474,12 @@ public sealed class RelayHub
             logger.LogInformation("Relay session {Name} started; departures now hold seats", session.Info.Name);
         }
         else state?.Sent(session, sender);
+        Deliver(session, sender, to, data, message);
+    }
+
+    private void Deliver(RelaySession session, RelayEntity sender, uint to, byte[] data, GameMessage message)
+    {
+        var from = sender.Id;
         var recipients = Recipients(session, from, to);
         session.Journal?.Record(from, to, data);
         if (message.Traced) logger.LogInformation("Game {Session} {From:x8}->{To:x8} {Message} to {Count}", session.Info.Name, from, to, message, recipients.Count);
@@ -447,27 +490,40 @@ public sealed class RelayHub
             if (recipient.Delivered.Count < RelayEntity.DeliveredLimit) { recipient.Delivered.Add(frame); state?.Delivered(session, recipient, frame); }
             if (recipient.Owner is not AwaySeat && !recipient.CatchingUp) recipient.Heard = recipient.Delivered.Count;
             recipient.Owner.Post(frame);
-            if (recipient.Owner is AwaySeat && message.Id == GameMessage.LoadEnd) Acknowledge(session, recipient, sender);
+            if (recipient.Owner is AwaySeat) ForAwaySeat(session, recipient, sender, message);
         }
     }
 
     /// <summary>
-    /// The engine sending a world waits for each player's two receipts and gives up after a while
-    /// ("Error sending data"). An away seat has the whole transfer in its log for when its player
-    /// returns, so the relay answers in its place.
+    /// What an away seat's engine would answer at once, so that the others are not left waiting
+    /// for it. The rest waits in the seat's log for the merger or the player's return.
     /// </summary>
-    private void Acknowledge(RelaySession session, RelayEntity seat, RelayEntity sender)
+    private void ForAwaySeat(RelaySession session, RelayEntity seat, RelayEntity sender, GameMessage message)
     {
-        foreach (var id in new[] { GameMessage.LoadReceived, GameMessage.LoadReceipt })
+        static byte[] U32(uint value) => BitConverter.GetBytes(value);
+        if (message.Id == GameMessage.LoadEnd)
         {
-            byte[] data = [.. BitConverter.GetBytes(seat.Colour), .. BitConverter.GetBytes(seat.Id), .. BitConverter.GetBytes(id), .. BitConverter.GetBytes(0x14u), .. new byte[4]];
-            session.Journal?.Record(seat.Id, sender.Id, data);
-            var frame = new FrameWriter(RelayProtocol.Deliver).U32(seat.Id).U32(sender.Id).Blob(data).Finish();
-            if (sender.Delivered.Count < RelayEntity.DeliveredLimit) { sender.Delivered.Add(frame); state?.Delivered(session, sender, frame); }
-            if (sender.Owner is not AwaySeat && !sender.CatchingUp) sender.Heard = sender.Delivered.Count;
-            sender.Owner.Post(frame);
+            // The engine sending a world waits for each player's two receipts and gives up after a
+            // while ("Error sending data").
+            foreach (var id in new[] { GameMessage.LoadReceived, GameMessage.LoadReceipt })
+            {
+                byte[] data = [.. U32(seat.Colour), .. U32(seat.Id), .. U32(id), .. U32(0x14), .. new byte[4]];
+                Deliver(session, seat, sender.Id, data, GameMessage.Parse(data));
+            }
+            logger.LogInformation("Game {Session} {Seat:x8} is away; the relay acknowledged the world from {From:x8} for it", session.Info.Name, seat.Id, sender.Id);
+            // A world for an away seat may be the merger's business (MergerService).
+            Changed?.Invoke();
         }
-        logger.LogInformation("Game {Session} {Seat:x8} is away; the relay acknowledged the world from {From:x8} for it", session.Info.Name, seat.Id, sender.Id);
+        else if (message.Id == GameMessage.Simultaneous && message.Code == GameMessage.Ready && SeatDone(session.Info.Instance, seat.Id))
+        {
+            // HD's simultaneous turns: a player who is done asks the next in the chain whether it is
+            // ready for the world (0x1002) and sends it on the answer (0x1003). A seat whose player
+            // ended the turn and left is ready: the world goes into its log.
+            // Header: colour, id, message, size, one unused word; then the word count, the code, the colour and the answer.
+            byte[] data = [.. U32(seat.Colour), .. U32(seat.Id), .. U32(GameMessage.Simultaneous), .. U32(0x24), .. U32(0), .. U32(3), .. U32(GameMessage.Acknowledged), .. U32(seat.Colour), .. U32(1)];
+            logger.LogInformation("Game {Session} {Seat:x8} is away and done; the relay told {From:x8} it is ready for the world", session.Info.Name, seat.Id, sender.Id);
+            Deliver(session, seat, 0, data, GameMessage.Parse(data));
+        }
     }
 
     private void Chat(IRelayPeer peer, FrameReader r)
@@ -581,18 +637,23 @@ public sealed class AwaySeat(string label) : IRelayPeer
     public void Post(byte[] frame) { }
 }
 
-/// <summary>Engine message header (sender, ?, id, size), followed by the payload at +0x14.</summary>
-public readonly record struct GameMessage(uint Id, uint Size, uint Sub, int Length)
+/// <summary>
+/// Engine message header (sender colour, sender id, id, size), followed by the payload at +0x14.
+/// HD's simultaneous-turn messages (0x8A2) carry a word count there and their code at +0x18.
+/// </summary>
+public readonly record struct GameMessage(uint Id, uint Size, uint Sub, uint Code, int Length)
 {
     public const uint LoadGame = 0x3E8, LoadChunk = 0x3E9, LoadResend = 0x3EA, LoadEnd = 0x3EB, Departure = 0x3F6, CurrentPlayer = 0x3F8,
         LoadReceived = 0x438, LoadReceipt = 0x439, Simultaneous = 0x8A2;
+    /// <summary>Simultaneous-turn codes: a player is done; it asks the next in the chain whether it is ready for the world; the answer.</summary>
+    public const uint Done = 0x1001, Ready = 0x1002, Acknowledged = 0x1003;
     public static GameMessage Parse(byte[] data)
     {
         uint At(int offset) => data.Length >= offset + 4 ? BitConverter.ToUInt32(data, offset) : 0;
-        return new(At(8), At(12), At(0x14), data.Length);
+        return new(At(8), At(12), At(0x14), At(0x18), data.Length);
     }
     public bool Traced => Id is LoadGame or LoadEnd or LoadResend or Departure or CurrentPlayer or LoadReceipt or Simultaneous;
-    public override string ToString() => Id == Simultaneous ? $"0x{Id:x}/{Sub:x} ({Length} B)" : $"0x{Id:x} ({Length} B)";
+    public override string ToString() => Id == Simultaneous ? $"0x{Id:x}/{Code:x} ({Length} B)" : $"0x{Id:x} ({Length} B)";
 }
 
 /// <summary>Development journal of every game message in a session, for offline protocol analysis.</summary>

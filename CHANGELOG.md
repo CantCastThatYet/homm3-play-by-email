@@ -5,6 +5,14 @@ The release workflow publishes each version's section with its GitHub release.
 
 ## [Unreleased]
 
+### Added
+- The merger: the server changes the day for players who ended their turn and closed HotA, in a
+  HotA of its own (`Merger:Game`), so nobody waits for an absent player. It takes the seat from
+  the End Turn save as Continue would, merges and passes the turn on, runs the AI turns and the
+  new day as the last player, or opens the day as the first, and quits. Only the seat that
+  changed the day is saved from the merger; everyone else keeps their End Turn save and watches
+  the AI turns replayed on Continue. Verified with two players in both orders.
+
 ### Removed
 - Stand-ins and the turn limit. The server no longer plays an away player's seat in its own HotA,
   and the lobby's Turn limit button is gone. A day still changes only once every player's HotA is
@@ -17,6 +25,11 @@ The release workflow publishes each version's section with its GitHub release.
 - The relay acknowledges a world transfer on behalf of an away seat (receipts 0x438 and 0x439 in
   the seat's colour), so the sender no longer waits for the absent player and fails with "Error
   sending data". The transfer stays in the seat's log for the player's return.
+- The relay answers "ready for the world" (simultaneous-turn code 0x1003) for an away seat whose
+  player ended the turn, so the previous player's HotA sends its world into the seat's log
+  instead of waiting. `Merger:Game`, `Merger:Server`, `Merger:Launcher` and
+  `Merger:TimeoutSeconds` configure the merger; `POST .../captures?source=merger` files its
+  captures.
 
 ## [0.1.6] - 2026-10-27
 

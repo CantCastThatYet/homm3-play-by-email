@@ -66,6 +66,27 @@ Configuration can be supplied through environment variables:
 | `URLS` | Listening addresses; the source default is `http://127.0.0.1:5080` |
 | `Lobby__Name` | Community name shown in the app |
 | `Lobby__Database` | SQLite path; source default is `data/lobby.db` relative to the server's working directory |
+| `Merger__Game` | A HotA folder with the patch installed, on the server's machine: the merger changes the day for players who have left (below). Unset: no merger |
+| `Merger__Server` | The URL the merger's HotA reaches this server at; default: the first listening address |
+| `Merger__Launcher` | A command to run the merger's HotA through, such as `wine`; default: none |
+| `Merger__TimeoutSeconds` | How long one merger run may take; default 900 |
+
+### The merger
+
+With simultaneous turns, HD passes each player's turn along the colour chain: a player who is
+done merges the previous player's turn when it arrives and passes the result on, the last one
+runs the AI turns and the new day, and the first one, on taking the new day, announces it to the
+others. A player who ended the turn and closed HotA cannot do their part, so the day would wait
+for them. The merger does it instead: the server starts a HotA of its own in `Merger__Game`,
+which takes the seat from the player's End Turn save exactly as Continue would, lets the engine
+work through what the relay replays, and quits. Nobody plays in it. Only the seat that changed
+the day is saved from the merger (its player cannot replay the AI turns, which would roll
+differently); everyone else keeps their End Turn save and watches the AI turns replayed on
+Continue. The merger's HotA needs the game's map installed or a map of the same size, auto-update
+off in `HotA_Setup.ini`, and, when a player's hero is attacked during the AI turns, quick combat
+on, since nobody is there to fight the battle. Two mergers may run at once (one changing the day,
+one opening it for the first player). On Linux, run it through Wine with `Merger__Launcher`; not
+yet verified.
 
 Use HTTPS for an Internet-facing server: put it behind a TLS reverse proxy, forward HTTP and WebSocket traffic, and point clients directly at the HTTPS URL. The client deliberately rejects HTTP redirects. `/health` is the health endpoint. Proxy deployments currently share the write limit of 60 requests per minute per observed IP; forwarded client addresses are not trusted automatically.
 

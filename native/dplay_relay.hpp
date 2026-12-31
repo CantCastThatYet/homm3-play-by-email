@@ -61,6 +61,8 @@ std::uint32_t RejoinDeferredCount() noexcept;
 std::uint32_t ConsumedCount() noexcept;
 // Game messages this seat has sent through the relay, continuing a rejoined seat's captured count.
 std::uint32_t SentCount() noexcept;
+// World transfers this seat's engine completed (0x3EB): the merger's sign that its part is done.
+unsigned WorldsSent() noexcept;
 // A rejoining client restores its captured seat before it may see game messages:
 // Receive withholds them (system messages still flow) until this is called.
 void ReleaseGameMessages() noexcept;
