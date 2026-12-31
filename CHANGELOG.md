@@ -3,14 +3,14 @@
 What changed for players and server hosts in each release of the Heroes Post patch and server.
 The release workflow publishes each version's section with its GitHub release.
 
-## [Unreleased]
+## [0.1.7] - 2026-12-31
 
 ### Added
 - A server with a private, patched HotA installation can advance simultaneous turns
   after everyone finishes, even when everyone has left. Players who leave mid-turn
   keep their seats. The server never ends an unfinished turn for them.
-- The game waits for the defender when a battle needs an absent player. The
-  lobby shows who must return. Only the owner can answer the request.
+- The game waits for an absent defender. The lobby shows who must return.
+  Press **Continue** to defend your seat. Only the player can make that decision.
 - Windows and x86-64 Linux merger support, optional prestarted workers and a limit
   on concurrent games. The optional Wine image contains no game data.
 - HTTPS connections use encrypted WebSockets for the in-game lobby and game relay.
@@ -33,24 +33,30 @@ The release workflow publishes each version's section with its GitHub release.
   from a stale position while allowing the live game to reconnect.
 
 ### Removed
-- Stand-ins and the turn limit. The server no longer plays an away player's seat in its own HotA,
-  and the lobby's Turn limit button is gone.
+- Stand-ins and the lobby's turn limit. The server never plays a human turn
+  or fights a player's battles.
+
+### Known limits
+- Keep the server and the attacking game running while waiting for a defender.
+  A battle in progress has no checkpoint. The relay tests cover the invitation
+  and response. A full manual siege still needs testing in HotA.
+- Stay connected for battles between players and after simultaneous turns end.
 
 ### Server
-- See [the merger setup](README.md#the-merger) for Windows and Linux configuration.
+- See [the merger setup](https://github.com/CantCastThatYet/homm3-play-by-email/blob/v0.1.7/README.md#the-merger) for Windows and Linux configuration.
   Temporary worker credentials apply to a single game and seat. Workers release
   the seat for its owner if combat or a player choice appears.
 - `StandIn:*` settings, `PUT /api/relay/games/{id}/turn-limit` and the `LobbyTurnLimit` frame are
-  gone. `GET /api/relay` returns only the port. Patches up to 0.1.6 still work with this server;
-  their Turn limit button does nothing.
+  gone. `GET /api/relay` returns only the port. Patches up to 0.1.6 still work with this server.
+  Their Turn limit button does nothing.
 - The relay acknowledges a world transfer on behalf of an away seat (receipts 0x438 and 0x439 in
   the seat's colour), so the sender no longer waits for the absent player and fails with "Error
   sending data". The transfer stays in the seat's log for the player's return.
 - The relay answers "ready for the world" (simultaneous-turn code 0x1003) for an away seat whose
   player ended the turn, so the previous player's HotA sends its world into the seat's log
   instead of waiting. `Merger:Game`, `Merger:Server`, `Merger:Launcher` and
-  `Merger:TimeoutSeconds` configure the merger; `POST .../captures?source=merger` files its
-  captures.
+  `Merger:TimeoutSeconds` configure the merger. The server stores its captures through
+  `POST .../captures?source=merger`.
 
 ## [0.1.6] - 2026-10-27
 
