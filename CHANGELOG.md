@@ -6,19 +6,40 @@ The release workflow publishes each version's section with its GitHub release.
 ## [Unreleased]
 
 ### Added
-- The merger: the server changes the day for players who ended their turn and closed HotA, in a
-  HotA of its own (`Merger:Game`), so nobody waits for an absent player. It takes the seat from
-  the End Turn save as Continue would, merges and passes the turn on, runs the AI turns and the
-  new day as the last player, or opens the day as the first, and quits. Only the seat that
-  changed the day is saved from the merger; everyone else keeps their End Turn save and watches
-  the AI turns replayed on Continue. Verified with two players in both orders.
+- A server with a private, patched HotA installation can advance simultaneous turns
+  after everyone finishes, even when everyone has left. Players who leave mid-turn
+  keep their seats. The server never ends an unfinished turn for them.
+- Hosts can opt in to Auto Combat for AI attacks against players who already
+  finished their turns. It defaults to off and can result in permanent losses.
+- Windows and x86-64 Linux merger support, optional prestarted workers and a limit
+  on concurrent games. The optional Wine image contains no game data.
+- HTTPS connections use encrypted WebSockets for the in-game lobby and game relay.
+  Update the server first. HTTP connections still use plaintext TCP.
+- The manual ZIP includes a PowerShell helper for changing a password, generating
+  a recovery code, recovering an account, listing games and archiving inactive games.
+  Generate a code before you need it. The host can archive a started game once
+  everyone leaves. Automatic inactivity archiving is off by default.
+
+### Fixed
+- When the first player ends last, Continue can restore the next day's controls
+  even if all three players left before the change of day.
+- Continue identifies both the game and the seat, even when names are identical.
+- Middle players in a three-player game can forward the turn while away. Only
+  the last colour runs the AI. Players see a day change instead of a false return
+  and departure when a worker takes their seat.
+- Binary save differences larger than 16 KiB now upload successfully. The patch
+  retries with a full save on older servers that refuse large differences.
+- Players see a warning when simultaneous turns end. The server blocks Continue
+  from a stale position while allowing the live game to reconnect.
 
 ### Removed
 - Stand-ins and the turn limit. The server no longer plays an away player's seat in its own HotA,
-  and the lobby's Turn limit button is gone. A day still changes only once every player's HotA is
-  in the game.
+  and the lobby's Turn limit button is gone.
 
 ### Server
+- See [the merger setup](README.md#the-merger) for Windows and Linux configuration.
+  Temporary worker credentials apply to a single game and seat. Auto Combat against
+  an AI attacker requires explicit opt-in and remains experimental.
 - `StandIn:*` settings, `PUT /api/relay/games/{id}/turn-limit` and the `LobbyTurnLimit` frame are
   gone. `GET /api/relay` returns only the port. Patches up to 0.1.6 still work with this server;
   their Turn limit button does nothing.

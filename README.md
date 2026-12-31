@@ -2,7 +2,9 @@
 
 A native desktop companion for self-hosted Heroes III communities. Written in C# with Avalonia, ASP.NET Core, SignalR, and SQLite on .NET 10.
 
-**The Windows prototype plays HotA multiplayer through this server.** HotA's DirectPlay transport is replaced by a relay in the server, so players host and join in HotA's own multiplayer screens and chat in HotA. A player can leave after ending a turn, or mid-turn, and come back later. The next day starts once every player's HotA is back in the game. See [the relay and its verification](docs/relay-transport.md).
+**Heroes Post lets you play HotA multiplayer on your own server.** Players can leave and return during simultaneous turns. With the optional [merger](#the-merger) installed, the day can advance even if everyone has closed HotA. Every human must finish their own turn. The server never plays an unfinished turn for them.
+
+Wait for the **Turn ended and saved** message before closing. Mid-turn saves are periodic, so closing immediately after a move can lose that move. If HotA switches to sequential turns, stay connected and use its multiplayer saves. Offline PvP and restoring sequential turns are unsupported. See [tested scenarios and limits](docs/relay-transport.md#the-merger).
 
 ## Try it
 
@@ -16,7 +18,7 @@ Each player opens the desktop app, enters the server address and a name, connect
 
 **In-game lobby (no app).** Players run `HeroesPost-Setup.exe` (see [Player download](#player-download)), or copy `version.dll` and `HeroesPost.Native.dll` into the HotA folder by hand. HotA's multiplayer screen then has a Heroes Post button. The first time, it asks for the server's address; the lobby's Server button changes it later. It then asks you to sign in or register an account (a name and a password that work from any computer), then opens a lobby with your games, the server's games, chat, Create, Join and Continue; see [In-game lobby](docs/relay-transport.md#in-game-lobby-game-patch) and [Accounts](docs/relay-transport.md#accounts).
 
-The relay listens on TCP port 5090 (`Relay:Port`) next to the HTTP port. Players' copies connect to the server's host name on that port. Only the supported HotA build is accepted; see `NativeBridge.Fingerprints`. Hosting by hand in HotA's menus has not been verified yet, and other limits are listed in the relay document.
+Use an **HTTPS** server address for encrypted lobby, game, and save traffic. Updated players use WebSockets on the HTTPS port, including after reconnecting. Upgrade the server first. The client will not switch to an unencrypted connection if the secure connection fails. An HTTP address selects the legacy plain TCP relay on port 5090 by default. Use HTTP only on a trusted network or locally.
 
 The Windows native package is `artifacts/HeroesPost-win-x64.zip` when built locally. Extract the whole folder and run `HeroesLobby.Desktop.exe`; no .NET installation is required. Keep the DLLs beside the executable.
 
@@ -49,9 +51,9 @@ Linux specifics, checked 2026-10-26 with the image on Ubuntu 24.04 and two HotAs
 - One left and came back with Continue, and both reached the next day with identical games.
 - A container restart mid-game was resumed by both clients without a gap.
 
-Keep in mind:
-- **Relay port:** the relay must be reachable directly on the same port number the server listens on (`Relay__Port`), because the server tells clients its own port. It is plain TCP, not HTTP, so it does not go through a reverse proxy. It is also not encrypted, including the sign-in token it carries.
-- **Away players:** nobody plays an away player's seat. The others wait until that player continues. A day still changes without everyone online at once: checked 2026-10-26, both players ended day 3 and quit, the host continued alone and its game waited, then the other player continued and both reached day 4 with identical worlds. That needs patch 0.1.2 or later; with 0.1.1, a host who ended the turn and left before the last player ended it stayed on the old day after Continue. The host leaving again before the others return has not been tried. Change `Lobby__Name` to name your community. `docker compose down` retains the volume; adding `-v` deletes it.
+The standard image runs the relay without a game installation. Players may leave, but the day can stall until a required player returns. For unattended day changes use the [merger setup](#the-merger). Change `Lobby__Name` to name your community. `docker compose down` retains the data volume. Adding `-v` deletes it.
+
+For an Internet-facing server, terminate TLS at a reverse proxy and forward the API and WebSocket upgrades, including `/api/relay/socket`. Allow large binary save uploads and long-lived game connections. Point clients directly at the HTTPS URL. Keep the backend HTTP port and the legacy TCP port private. Older clients use the plaintext relay even if their API uses HTTPS. With only updated HTTPS clients, bind `Relay__Address` to `127.0.0.1` on the server to keep TCP local. The merger can still use loopback. `/health` reports server health.
 
 Without Docker:
 
@@ -69,36 +71,50 @@ Configuration can be supplied through environment variables:
 | `Merger__Game` | A HotA folder with the patch installed, on the server's machine: the merger changes the day for players who have left (below). Unset: no merger |
 | `Merger__Server` | The URL the merger's HotA reaches this server at; default: the first listening address |
 | `Merger__Launcher` | A command to run the merger's HotA through, such as `wine`; default: none |
-| `Merger__TimeoutSeconds` | How long one merger run may take; default 900 |
+| `Merger__TimeoutSeconds` | Maximum duration per assignment in seconds, default 900 |
+| `Merger__WarmWorkers` | Engines to start before they are needed, default 0 on Windows and 1 in the merger image |
+| `Merger__ParallelGames` | Concurrent games changing days, default 1, maximum 8 |
+| `Merger__AutoCombat` | Opt in to HotA resolving AI attacks on completed turns, default false |
+| `Relay__ArchiveAfterDays` | Archive started games after all players have been away this many days, disabled by default |
 
 ### The merger
 
-With simultaneous turns, HD passes each player's turn along the colour chain: a player who is
-done merges the previous player's turn when it arrives and passes the result on, the last one
-runs the AI turns and the new day, and the first one, on taking the new day, announces it to the
-others. A player who ended the turn and closed HotA cannot do their part, so the day would wait
-for them. The merger does it instead: the server starts a HotA of its own in `Merger__Game`,
-which takes the seat from the player's End Turn save exactly as Continue would, lets the engine
-work through what the relay replays, and quits. Nobody plays in it. Only the seat that changed
-the day is saved from the merger (its player cannot replay the AI turns, which would roll
-differently); everyone else keeps their End Turn save and watches the AI turns replayed on
-Continue. The merger's HotA needs the game's map installed or a map of the same size, auto-update
-off in `HotA_Setup.ini`, and, when a player's hero is attacked during the AI turns, quick combat
-on, since nobody is there to fight the battle. Two mergers may run at once (one changing the day,
-one opening it for the first player). On Linux, run it through Wine with `Merger__Launcher`; not
-yet verified.
+Use a dedicated private HotA installation with the same HD build and patch as the players. Disable updates in that installation. Supply the scenario or a map with matching size and underground settings. On Windows set `Merger__Game` to this folder, `Merger__Server` to the server's local URL, and optionally `Merger__WarmWorkers=1`. Then start the server.
 
-Use HTTPS for an Internet-facing server: put it behind a TLS reverse proxy, forward HTTP and WebSocket traffic, and point clients directly at the HTTPS URL. The client deliberately rejects HTTP redirects. `/health` is the health endpoint. Proxy deployments currently share the write limit of 60 requests per minute per observed IP; forwarded client addresses are not trusted automatically.
+On x86-64 Linux the optional Compose configuration runs .NET, Wine and Xvfb in one container. The image contains no game files. The entrypoint copies the read-only mount into a private Wine prefix on startup. Use a clean game folder without player accounts, personal saves or captures. Allow space for a second copy.
 
-Run one server process per database. Back up the data volume while the server is stopped, or use SQLite's backup mechanism; copying only the live `.db` file can omit WAL data. This prototype has open player registration and no operator console, quotas, account recovery, or abuse moderation. It is intended for small trusted communities.
+```sh
+export HEROES_POST_GAME=/srv/private/patched-hota
+docker compose -f compose.yaml -f compose.merger.yaml up -d --build
+```
+
+The Compose override accepts `HEROES_POST_WARM_WORKERS`, `HEROES_POST_PARALLEL_GAMES` and `HEROES_POST_AUTO_COMBAT`. Use both Compose files for subsequent operations. Run one server per database and back up the data volume while stopped, or use a SQLite backup with the matching relay files.
+
+Each idle engine waits at the main menu. An assignment gives it a temporary sign-in for one game and seat. It resumes the completed turn, processes the waiting messages and exits. The last player runs the AI and the first opens the new day. The server saves the AI result once so returning players do not reroll it. Budget for two engines per active game, plus any extra battle defenders. Each assignment uses a fresh process.
+
+**AI attacks** can require the defender to return. Enable Auto Combat only if your group wants HotA to resolve those battles, including possible losses. This experimental option applies during AI turns after End Turn. It does not resolve fights between humans. Leave it off for manual decisions. The Wine entrypoint sets the corresponding Quick Combat preference. On Windows, check the dedicated game's preferences separately.
+
+## Account recovery and game cleanup
+
+The manual ZIP includes [HeroesPost-Account.ps1](native/HeroesPost-Account.ps1). Run it in PowerShell using the same server and account name as the game. It prompts for secrets. Save a code privately **before** you forget your password.
+
+```powershell
+.\HeroesPost-Account.ps1 -Server https://example.org -Name Alice -Action RecoveryCode
+```
+
+- `RecoveryCode` replaces any prior code. `Recover` uses it once to set a new password. `ChangePassword` uses your existing password. Either password change invalidates existing sign-ins and recovery codes. Sign in again and generate a new code.
+- `Games` lists game IDs. The host can use `Archive -GameId <id>` after everyone leaves a started game. Automatic archiving is optional and checks at startup and every six hours.
+- Archiving removes a game from the lobby for all players. The operator can restore it with the server stopped by moving the matching game folder out of `.archive` in the relay and capture directories. Keep their names unchanged. Disable automatic archiving before restoring an old game.
+
+Registration is open. The server is intended for small trusted communities. Proxy deployments share rate limits by the IP the server sees.
 
 ## Identity and privacy
 
 The app remembers a separate identity for each server URL. On Windows, credentials live in `%LOCALAPPDATA%/HeroesPost/profile.json`. Other platforms use .NET's local application data directory. `HEROES_POST_PROFILE` overrides the profile directory, which is useful for trying two players locally.
 
-Back up this private file: its bearer tokens are the keys to your reserved seats. Display names are labels, not authentication. Changing your name does not create a new identity on a server you already joined. Changing the server hostname/port creates a different profile entry. There is no recovery or credential rotation UI yet. Do not share the profile or commit it to source control.
+Back up this private file: its bearer tokens are the keys to your reserved seats. Display names are labels, not authentication. Changing your name does not create a new identity on a server you already joined. Changing the server hostname/port creates a different profile entry. The game patch keeps its tokens in `accounts.ini`. Account recovery requires a named account and a previously saved code. The older desktop-only guest identities have no password recovery. Do not share the profile or commit it to source control.
 
-Game passwords control joining. Game names, map labels, rosters, and preferences are visible to anyone who can reach the server. Passwords are salted and hashed on the server; player tokens are stored there as hashes. The local profile contains the actual tokens and relies on your user account's filesystem protection.
+Game passwords control joining. Game names, map labels, rosters, and preferences are visible to anyone who can reach the server. Keep game passwords separate from account passwords. Relay state may contain game passwords. The server stores salted account password hashes and hashes of player tokens and recovery codes. The local profile contains the actual tokens and relies on your user account's filesystem protection.
 
 ## Project layout
 
@@ -119,7 +135,7 @@ The server still serves the earlier lobby API (games, readiness, scripted native
 `native/package.ps1` builds what players download, in `artifacts/release`:
 
 - `HeroesPost-Setup-<version>.exe`, a small installer carrying both DLLs. It finds HotA (the HotA installer's uninstall entry, a running HotA, the usual folders, or Browse) and checks the six files the patch is pinned to (`native/supported_build.hpp`). It refuses an unsupported HotA build, another mod's `version.dll`, or a running HotA. It installs the two DLLs, adds an Add or Remove Programs entry for the Windows user, and has Uninstall. It asks for administrator rights only when Windows refuses a write. English or Russian, after the Windows language. `/S /D=<folder> [/uninstall] [/lang=en|ru] [/log=<file>]` runs it without a window.
-- `HeroesPost-<version>.zip`, the same two DLLs and a readme for installing by hand.
+- `HeroesPost-<version>.zip`, the two DLLs, a readme for installing by hand and the optional account helper.
 - `SHA256SUMS.txt`.
 
 The installer does not set the server: the game asks for it. Pushing a tag `v1.2.3` runs `.github/workflows/release.yml`, which builds these and publishes a GitHub release. The files are not code-signed, so Windows SmartScreen warns about the installer on first run.

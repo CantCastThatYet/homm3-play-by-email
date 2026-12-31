@@ -28,6 +28,7 @@ public sealed partial class LobbyStore
         using var command = db.CreateCommand();
         command.CommandText = """
             PRAGMA journal_mode=WAL;
+            CREATE TABLE IF NOT EXISTS recovery (player_id TEXT PRIMARY KEY, code_hash TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS games (id TEXT PRIMARY KEY, document TEXT NOT NULL);
             """;
         command.ExecuteNonQuery();
@@ -68,6 +69,7 @@ public sealed partial class LobbyStore
     {
         if (authorization is null || !authorization.StartsWith("Bearer ", StringComparison.Ordinal) || authorization.Length != 71)
             throw new LobbyError(401, "Reconnect to this server to establish your player identity.");
+        if (MergeFor(authorization) is { } grant) return grant.Player;
         using var db = Open();
         using var command = db.CreateCommand();
         command.CommandText = "SELECT p.id, p.name FROM tokens t JOIN players p ON p.id=t.player_id WHERE t.token_hash=$hash";

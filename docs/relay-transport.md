@@ -241,7 +241,7 @@ launcher and no desktop app:
   - the buttons **Create**, **Join**, **Continue**, **Sign out** and **Close**.
 
 - **Push, not polling.** The first time the window opens, a worker thread
-  (`native/lobby_client.cpp`) opens its own TCP connection to the game relay, separate from
+  (`native/lobby_client.cpp`) opens its own connection to the game relay, separate from
   the one HotA's DirectPlay uses. It finds the port with `GET /api/relay` and sends Hello with
   the lobby token, then `LobbyWatch`. The server (`RelayLobbyFeed`) answers with the
   player's lobby state and the last 30 chat lines. After that it sends a new state only when
@@ -252,7 +252,9 @@ launcher and no desktop app:
   when it drops, so the lobby is current whenever it is opened again. TCP keep-alive probes
   every 30 seconds detect a dead route. The worker posts a mouse move to the game window
   when anything changes while the window is open, and the window repaints only then.
-  Plain TCP, like the game traffic: nothing on the relay port is encrypted.
+  With an HTTPS server URL, both connections use WinHTTP WebSockets over TLS at
+  `/api/relay/socket`. The same relay frames travel over both transports. Redirects and
+  plaintext fallback are disabled. An HTTP server URL still selects unencrypted TCP.
 - **Create** turns the relay on, then sends HotA's multiplayer dialog the clicks it would
   get from the player: TCP/IP, then Host. HotA's own session-name dialog and scenario setup
   follow. The "Your IP Address" caption is replaced with the server address.
@@ -422,41 +424,67 @@ into the same handoff wait instead of releasing the loop.
 
 ### The merger
 
-Checked 2026-10-28 with two players, both orders, locally (server, both players and the merger's
-HotA on one PC). The server's `MergerService` watches the relay's seats; the patch's merge mode
-(`seat_keeper.cpp` `MergeRun`, started by `HEROESPOST_MERGE=<game id>` with a server-minted
-sign-in of the seat's player in `HEROES_POST_PROFILE`) takes the seat as Continue would, waits
-for the engine to do its part and quits with a code the server reads.
+The 2026-10-28 Windows runs covered two players in both orders. The local 2026-12-31
+runs also covered three humans on Free for All. Blue and Tan both closed HotA after End
+Turn. Red finished last. Two prestarted workers took about 13 seconds each to forward
+Blue's world and save Tan's next day. Red saved a 77,377-byte difference. Both players
+continued successfully, and all three advanced into week three. A Linux container
+running Wine and Xvfb also loaded a snapshot from just after all three End Turns,
+with everybody offline. Blue passed its world on, Tan ran the AI and Red opened day two.
+Only Tan needed a fresh save in that test. Timings depend on the map and host.
+
+`MergerService` keeps a bounded pool of HotA processes at the main menu with
+`HEROESPOST_MERGE=standby`. A worker signals readiness in its private profile. The
+server writes a temporary sign-in and atomically hands over an assignment for one
+game and seat. The process exits after that assignment. The sign-in exists only in
+memory on the server and is revoked on exit, timeout or cancellation. Relay players
+see the person as away while a worker is connected.
 
 What HD needs, found on the way:
 
 - A player who is done sends its world to the next in the chain only after that one answers
   "ready" (0x8A2 code 0x1002 answered by 0x1003). The relay answers for an away seat whose
-  latest capture is an End Turn (`RelayHub.ForAwaySeat`), so the world lands in the seat's log.
+  latest capture is an End Turn for the current day (`RelayHub.ForAwaySeat`), so the world lands in the seat's log.
 - The first participant, on taking a new day, sends 0x8A2/0xd, a 243-byte 0x8A2/0x1006 roster
   that differs every day, 0x3F8 and 0x8A2/0xd. Until a later client receives these, its engine
   stays with the first player as current player and HD's day counter at the old day: a capture
   then is inconsistent (`resume_st_date_or_hero_count_mismatch` on resume), and the client is not
   on its turn. So an away first player gets a merger run too, which takes the day, announces it
   and quits without capturing.
-- A seat is captured from the merger only when it is the chain's last (HD role 1) and changed
+- A seat is captured from the merger only when it is the chain's last (no successor) and changed
   the day, and only once the first player's announcement has set its day; the merger waits up to
   eight minutes for it. Every other seat keeps its End Turn capture: on Continue the relay replays
   the frames the merger took as heard, the engine re-enacts the AI turns and takes the new day,
   and its own answers are discarded.
-- The merger ends its run three seconds after its engine sent a world, so that a non-last seat
-  does not also take a new day sent straight back by a live last player; when it does anyway,
-  it still quits without capturing.
+- If the first player ends last, the capture may already contain every Done flag.
+  The save precedes the native call that starts the handoff. On a restart the
+  engine can announce a new date with yesterday's End Turn button still disabled.
+  For that case the server includes the final recorded Done in the answered
+  replay. It can rewind through presence messages, but never through another
+  world, a move or a battle. The relay discards the duplicate handoff.
+- The saved End Turn table identifies the last colour by its missing successor. Both
+  intermediate and last participants have role 1. An intermediate seat can clear its
+  done flag immediately after it forwards a world.
+- There is one exception to the normal save rule. A worker that defends against an AI
+  attack also needs a new save to avoid fighting the same battle on Continue.
 
-The server's rule (`MergerService.Pending`): the seat is away, its player's account is known, its
-latest capture is an End Turn of the game's current day (the latest day any seat was captured at),
-and either frames it has not heard need its engine (`RelaySeatView.MustAct`: a world from a lower
-colour, or a "done" from a higher one) or it is the first participant with a new day waiting
-(`DayWaiting`). Two runs may go at once. Failed runs back off (2, 4, 8 ... 60 minutes).
+On startup and whenever a game or capture changes, the scheduler checks for absent
+players with a completed turn on the latest saved day. It ignores mid-turn saves.
+The first colour acts on a later colour's Done or the new day's world. Later colours
+act on a predecessor's complete transfer (`LoadEnd`). A five-second rescan covers missed
+events. Failed jobs that still have work back off for 2, 4, 8 and up to 60 minutes.
+Each active game has room for the first and last engines simultaneously, plus an
+engine for each additional defender. The server restores the replay position at least
+as far as the latest saved capture's consumed frame count. If both world receipts
+from a later player reached disk before the session metadata, the server also
+treats that transfer as answered. A single receipt or mismatched senders are
+insufficient. A subsequent battle or new day remains pending.
 
-Not covered yet: three or more players; a battle against the away player's hero during the AI
-turns (the merger's HotA should have quick combat on); the merger on Linux through Wine; the
-merger's HotA is started again for every run (about 45 seconds each).
+With the experimental `Merger:AutoCombat` option, a targeted battle request (0x3ED)
+after a current-player announcement (0x3F8) for an AI colour can wake an away
+defender. Both messages must come from the last human's engine. The worker checks
+the active colour against the human rows from End Turn before using HotA's Auto
+Combat command. The option defaults to off. Human opponents must play live.
 
 ### Seat saving in the patch
 
@@ -475,7 +503,9 @@ merger's HotA is started again for every run (about 45 seconds each).
   stored (`native/capture_delta.cpp`, `POST .../captures/delta`): copies of the old zip and the
   new bytes, with both zips' SHA-256. The server rebuilds the capture, checks it and stores it as
   usual. It answers 412 when its latest capture is another one, and the patch then sends the whole
-  capture; a server without the endpoint answers 404, and the patch stops trying;
+  capture. It also falls back to a full capture on a 413 from an older server. A 404
+  disables differences for that process. Both upload routes now use the capture size
+  limit, including differences larger than the 16 KiB JSON request limit.
 - it deletes the process's older capture folders.
 
 Differences, checked 2026-10-27 on Air Supremacy (72x72) with two R24 HotAs and a local server:
@@ -487,7 +517,9 @@ A capture of a 72x72 map is about 2.5 MB uncompressed.
 
 ### Continue
 
-**Continue** in the lobby is enabled for a started game where the player is away.
+**Continue** requires a started game, an away seat and a saved position. The game ID
+and seat ID distinguish identically named games and identically named players. A seat
+in a day change shows as changing day until the worker disconnects.
 
 1. A worker thread calls `POST /api/relay/games/{id}/resume`. The server builds the resume image from the latest capture (`NativeResumeImage`, now shared
    with `NativeHost resume`) and returns one package (`ResumePackage.cs`): the image, the queued
@@ -498,7 +530,7 @@ A capture of a 72x72 map is about 2.5 MB uncompressed.
    HotA reads them. `version.dll` in the new process waits for the old one to exit before the game
    starts.
 3. The new process renames the ini so a failure cannot loop, waits for the main menu, and then:
-   - turns the relay on with `rejoin=`, `seat=` and `seatid=`;
+   - turns the relay on with `only=`, `rejoin=`, `seat=` and `seatid=`;
    - runs the same adapter commands `NativeHost resume` uses;
    - starts the one-player scaffold under the seat's own name, because HD remembers the
      scaffold's player name as its multiplayer name;
@@ -653,22 +685,25 @@ and on day 2, ended the turn both times, and both players reached days 2 and 3. 
 from its day-1 End Turn capture after Blue had ended the day, worked through the day change, and
 had its buttons back on day 2.
 
-### Not yet done
+### Limits
 
-- Leaving and returning stops working once simultaneous turns end: after day 252, or when
-  players come into contact. A host who unticks them in the PvP options gets a game without them.
+- When simultaneous turns end, for example after day 252 or on human contact,
+  HotA must stay connected. After 15 seconds in sequential play, an updated client
+  warns the player and reports the seat as live only. The server preserves this flag
+  across restarts and refuses a stale save. A network reconnect with the original
+  running process still works. Use HotA's multiplayer saves for sequential play.
 - The first capture of a process, and any the server cannot take as a difference, is uploaded
   whole and uncompressed (2 to 2.5 MB on a 72x72 map).
 - A player who quits mid-turn still loses what they did since the last capture (at most about
   four seconds). The relay now delivers those actions only once, but the resumed world lacks them.
-- Finished or abandoned games are never removed from the relay or its state folder.
-- A day advances only while every player's HotA is in the game. A player who ended the turn and
-  quit holds up the next day until they continue.
-- Not yet tested: contact between human players; more than two humans; Continue on a map whose file name is not plain ASCII (the scaffold request
-  takes ASCII names only).
+- Four or more humans, direct PvP, elimination during a day change and returning
+  to a map with a non-ASCII file name still need coverage.
+- The host can archive a game after everyone has left. Optional inactivity archiving
+  moves files to `.archive`. Operators still manage disk space and permanent deletion.
 - A sign-in token is stored in plain text in the Windows user's `accounts.ini` and, during a
   Continue, in the tagged continue file.
-- There is no way yet to change a password or recover a forgotten one, and the desktop app
-  still makes players without accounts (`POST /api/players`).
+- Account password changes and single-use recovery codes are available through
+  [the PowerShell helper](../native/HeroesPost-Account.ps1). Desktop guest identities
+  still have no recovery code.
 - HD's start-up update check once replaced `HD_HOTA.dll` in a test copy. The launcher now sets
   `<Update.CheckAtStart> = 0` in owned copies.

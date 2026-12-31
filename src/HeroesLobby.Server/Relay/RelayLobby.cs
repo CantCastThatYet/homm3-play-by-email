@@ -99,11 +99,11 @@ public sealed class RelayLobbyFeed
                 case RelayProtocol.LobbyWatch:
                     var watcher = watchers[peer] = new Watcher(account);
                     Push(peer, watcher, hub.Games());
-                    peer.Post(ChatFrame(chat.Recent()));
+                    if (account.MergeGame == null) peer.Post(ChatFrame(chat.Recent()));
                     logger.LogInformation("Lobby watched by {Name} from {Peer}", account.Name, peer.Label);
                     return;
                 case RelayProtocol.LobbyChat:
-                    Say(peer, account, Encoding.UTF8.GetString(r.Blob()));
+                    if (account.MergeGame == null) Say(peer, account, Encoding.UTF8.GetString(r.Blob()));
                     return;
             }
         }
@@ -120,7 +120,7 @@ public sealed class RelayLobbyFeed
         catch (LobbyError error) { peer.Post(Notice(RelayProtocol.NoticeText, error.Message)); return; }
         watcher.Posts.Enqueue(now);
         var frame = ChatFrame([chat.Post(account.Name, clean)]);
-        foreach (var other in watchers.Keys) other.Post(frame);
+        foreach (var (other, listener) in watchers) if (listener.Account.MergeGame == null) other.Post(frame);
     }
 
     private void Publish()
@@ -140,6 +140,7 @@ public sealed class RelayLobbyFeed
     // Sends the watcher's state if it differs from the last one it got.
     private void Push(IRelayPeer peer, Watcher watcher, IReadOnlyList<RelayGameView> games)
     {
+        if (watcher.Account.MergeGame is { } job) games = games.Where(g => g.Instance == job).ToList();
         var state = new RelayLobby(watcher.Account.Name,
             RelayEndpoints.MyGames(watcher.Account.Id, games, captures),
             games.Select(Open).OrderBy(g => g.Started).ThenBy(g => g.Name, StringComparer.OrdinalIgnoreCase).ToList());

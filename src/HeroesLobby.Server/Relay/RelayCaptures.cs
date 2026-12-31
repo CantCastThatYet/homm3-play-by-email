@@ -45,6 +45,14 @@ public sealed class RelayCaptures(IConfiguration config, ILogger<RelayCaptures> 
         return null;
     }
 
+    public bool CompletedToday(RelaySession session, uint seat)
+    {
+        var game = session.Info.Instance;
+        if (Latest(game, seat) is not { Kind: "completion" } done) return false;
+        return !session.Entities.Values.Any(s => !s.Group && Latest(game, s.Id) is { } capture &&
+            (capture.Month, capture.Week, capture.Day).CompareTo((done.Month, done.Week, done.Day)) > 0);
+    }
+
     /// <summary>Raised after a capture is stored.</summary>
     public event Action? Stored;
 
@@ -54,6 +62,8 @@ public sealed class RelayCaptures(IConfiguration config, ILogger<RelayCaptures> 
         var capture = Inspect(bundle);
         lock (gate)
         {
+            if (Directory.Exists(Path.Combine(root, ".archive", game.ToString("N"))))
+                throw new LobbyError(409, "This game is archived.");
             if (Latest(game, seat) is { } current && capture.Consumed < current.Consumed)
                 throw new LobbyError(409, $"This capture is older than the stored one ({capture.Consumed} < {current.Consumed} relay messages).");
             var folder = System.IO.Path.Combine(root, game.ToString("N"), seat.ToString("x8"));
@@ -70,6 +80,28 @@ public sealed class RelayCaptures(IConfiguration config, ILogger<RelayCaptures> 
                 capture.Kind, seat, game, source, capture.Month, capture.Week, capture.Day, capture.Consumed, capture.Sent);
             Stored?.Invoke();
             return capture;
+        }
+    }
+
+    internal void Archive(Guid game, Action archiveSession)
+    {
+        lock (gate)
+        {
+            var folder = Path.Combine(root, game.ToString("N"));
+            var destination = Path.Combine(root, ".archive", game.ToString("N"));
+            var move = Directory.Exists(folder);
+            if (move)
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
+                Directory.Move(folder, destination);
+            }
+            try { archiveSession(); }
+            catch
+            {
+                if (move) Directory.Move(destination, folder);
+                throw;
+            }
+            foreach (var key in latest.Keys.Where(k => k.Item1 == game)) latest.TryRemove(key, out _);
         }
     }
 
@@ -101,22 +133,23 @@ public static class RelayEndpoints
         games.SelectMany(g => g.Seats.Where(s => s.Account == account).Select(s =>
         {
             var capture = captures.Latest(g.Instance, s.Id);
-            var state = !g.Started ? "Lobby" : s.Away ? "Away" : "Playing";
-            return new RelayGameInfo(g.Instance, g.Name, g.Started, s.Name, s.Id, state, g.LiveClients, capture?.Kind, capture is null ? null : $"{capture.Month}/{capture.Week}/{capture.Day}",
+            var state = !g.Started ? "Lobby" : s.LiveOnly ? "LiveOnly" : s.Merging ? "Merging" : s.Away ? "Away" : "Playing";
+            return new RelayGameInfo(g.Instance, g.Name, g.Started, s.Name, s.Id, state, g.LiveClients - g.Seats.Count(x => x.Merging), s.LiveOnly ? null : capture?.Kind, s.LiveOnly || capture is null ? null : $"{capture.Month}/{capture.Week}/{capture.Day}",
                 g.Seats.Select(x => x.Name).ToArray(),
-                g.Seats.Select(x => new RelaySeatInfo(x.Name, x.Away ? "Away" : "Online", x.AwaySince)).ToList());
+                g.Seats.Select(x => new RelaySeatInfo(x.Name, x.Away || x.Merging ? "Away" : "Online", x.AwaySince)).ToList());
         })).ToList();
 
     public static void MapRelayEndpoints(this WebApplication app)
     {
         static PlayerInfo Who(HttpContext context, LobbyStore lobby) => lobby.Authenticate(context.Request.Headers.Authorization.ToString());
         // Who made the capture: the player's HotA, or the server's merger acting for the player.
-        static string Source(HttpContext context)
+        static string Source(HttpContext context, LobbyStore lobby, Guid id, uint seat)
         {
-            var source = context.Request.Query["source"].ToString();
-            if (source.Length == 0) return "player";
-            if (source.Length > 16 || !source.All(char.IsAsciiLetterLower)) throw new LobbyError(400, "Invalid capture source.");
-            return source;
+            var grant = lobby.MergeFor(context.Request.Headers.Authorization.ToString());
+            if (grant is not null && grant.Game == id && grant.Seat == seat) return "merger";
+            if (context.Request.Query["source"].ToString() is not ("" or "player"))
+                throw new LobbyError(403, "Only the merger can file a merger capture.");
+            return "player";
         }
         static (RelayGameView Game, RelaySeatView Seat) Mine(RelayHub hub, Guid id, PlayerInfo player)
         {
@@ -125,20 +158,43 @@ public static class RelayEndpoints
             return (game, seat);
         }
 
+        static async Task<byte[]> ReadCaptureBody(HttpContext context)
+        {
+            // Both full saves and binary differences can exceed the small JSON request limit.
+            var limit = context.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpMaxRequestBodySizeFeature>();
+            if (limit is { IsReadOnly: false }) limit.MaxRequestBodySize = NativeCaptureArchive.MaxBytes;
+            using var body = new MemoryStream();
+            await context.Request.Body.CopyToAsync(body, context.RequestAborted);
+            return body.ToArray();
+        }
+
         app.MapGet("/api/relay", (RelayServer relay) => new RelayServerInfo(relay.Port));
+
+        app.MapPost("/api/relay/games/{id:guid}/live-only", (Guid id, HttpContext context, LobbyStore lobby, RelayHub hub) =>
+        {
+            hub.SetLiveOnly(id, Who(context, lobby).Id, true);
+            return Results.NoContent();
+        }).RequireRateLimiting("writes");
+
+        app.MapPost("/api/relay/games/{id:guid}/archive", (Guid id, HttpContext context, LobbyStore lobby, RelayHub hub, RelayCaptures captures) =>
+        {
+            hub.Archive(id, Who(context, lobby).Id, captures);
+            return Results.NoContent();
+        }).RequireRateLimiting("writes");
 
         app.MapGet("/api/relay/games", (HttpContext context, LobbyStore lobby, RelayHub hub, RelayCaptures captures) =>
             MyGames(Who(context, lobby).Id, hub.Games(), captures));
 
         app.MapPost("/api/relay/games/{id:guid}/captures", async (Guid id, HttpContext context, LobbyStore lobby, RelayHub hub, RelayCaptures captures) =>
         {
-            var player = Who(context, lobby);
-            var limit = context.Features.Get<Microsoft.AspNetCore.Http.Features.IHttpMaxRequestBodySizeFeature>();
-            if (limit is { IsReadOnly: false }) limit.MaxRequestBodySize = NativeCaptureArchive.MaxBytes;
-            var (_, seat) = Mine(hub, id, player);
-            using var body = new MemoryStream();
-            await context.Request.Body.CopyToAsync(body, context.RequestAborted);
-            try { var capture = captures.Store(id, seat.Id, body.ToArray(), Source(context)); return Results.Ok(new { capture.Kind, capture.Consumed }); }
+            var (_, seat) = Mine(hub, id, Who(context, lobby));
+            var body = await ReadCaptureBody(context);
+            try
+            {
+                var capture = captures.Store(id, seat.Id, body, Source(context, lobby, id, seat.Id));
+                if (seat.LiveOnly) hub.SetLiveOnly(id, seat.Account!, false);
+                return Results.Ok(new { capture.Kind, capture.Consumed });
+            }
             catch (InvalidDataException error) { throw new LobbyError(400, "Invalid capture: " + error.Message); }
         });
 
@@ -148,15 +204,15 @@ public static class RelayEndpoints
         {
             var player = Who(context, lobby);
             var (_, seat) = Mine(hub, id, player);
-            using var body = new MemoryStream();
-            await context.Request.Body.CopyToAsync(body, context.RequestAborted);
+            var body = await ReadCaptureBody(context);
             try
             {
-                var delta = CaptureDelta.Read(body.ToArray(), NativeCaptureArchive.MaxBytes);
+                var delta = CaptureDelta.Read(body, NativeCaptureArchive.MaxBytes);
                 var latest = captures.Latest(id, seat.Id);
                 if (latest is null || latest.Sha256 != delta.BaseSha256)
                     throw new LobbyError(412, "The server has another capture of this seat; send the whole capture.");
-                var capture = captures.Store(id, seat.Id, delta.Apply(File.ReadAllBytes(latest.Path)), Source(context));
+                var capture = captures.Store(id, seat.Id, delta.Apply(File.ReadAllBytes(latest.Path)), Source(context, lobby, id, seat.Id));
+                if (seat.LiveOnly) hub.SetLiveOnly(id, seat.Account!, false);
                 return Results.Ok(new { capture.Kind, capture.Consumed });
             }
             catch (InvalidDataException error) { throw new LobbyError(400, "Invalid capture difference: " + error.Message); }
@@ -168,9 +224,10 @@ public static class RelayEndpoints
             var player = Who(context, lobby);
             var (game, seat) = Mine(hub, id, player);
             if (!game.Started) throw new LobbyError(409, "This game has not started.");
+            if (seat.LiveOnly) throw new LobbyError(409, "Simultaneous turns ended. The old save cannot be continued.");
             if (!seat.Away) throw new LobbyError(409, "Your HotA is already connected to this game.");
             var capture = captures.Latest(id, seat.Id) ?? throw new LobbyError(404, "There is no saved position for your seat yet.");
-            return new RelayClaim(id, game.Name, seat.Name, capture.Color, capture.Kind, capture.MapFile);
+            return new RelayClaim(id, game.Name, seat.Name, capture.Color, capture.Kind, capture.MapFile, seat.Id);
         });
 
         // The in-game Continue: serves everything the player's HotA needs to restart into its seat,
@@ -180,6 +237,7 @@ public static class RelayEndpoints
             var player = Who(context, lobby);
             var (game, seat) = Mine(hub, id, player);
             if (!game.Started) throw new LobbyError(409, "This game has not started.");
+            if (seat.LiveOnly) throw new LobbyError(409, "Simultaneous turns ended. The old save cannot be continued.");
             if (!seat.Away) throw new LobbyError(409, "Your HotA is already connected to this game.");
             var capture = captures.Latest(id, seat.Id) ?? throw new LobbyError(404, "There is no saved position for your seat yet.");
             NativeResumeImage image;
@@ -187,6 +245,8 @@ public static class RelayEndpoints
             catch (InvalidDataException error) { throw new LobbyError(409, "Your saved position cannot be resumed: " + error.Message); }
             if (image.Consumed < 0) throw new LobbyError(409, "Your saved position predates relay replay and cannot be resumed.");
             context.Response.Headers.CacheControl = "no-store";
+            if (image.RestartBarrier)
+                image = image with { Consumed = hub.BarrierReplayStart(id, seat.Id, image.Consumed) };
             return Results.Bytes(ResumePackage.Write(game.Name, seat.Name, seat.Id, image), "application/octet-stream");
         });
 

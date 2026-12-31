@@ -2,6 +2,7 @@
 #include <ws2tcpip.h>
 #include <mstcpip.h>
 #include "lobby_client.hpp"
+#include "relay_stream.hpp"
 #include "json_lite.hpp"
 #include <winhttp.h>
 #include <algorithm>
@@ -113,6 +114,14 @@ void StoreToken(const std::string& server, const std::string& token, const std::
 
 Settings ReadSettings() {
     Settings s; std::string token, tokenServer;
+    // A merger never reads or changes the local player's server selection.
+    wchar_t endpoint[2048]{};
+    const auto n = GetEnvironmentVariableW(L"HEROESPOST_MERGE_SERVER", endpoint, 2048);
+    if (n && n < 2048) {
+        s.server = Unslashed(Narrow(endpoint, CP_UTF8));
+        s.token = StoredToken(s.server);
+        return s;
+    }
     {
         std::ifstream in(iniPath); std::string line;
         while (std::getline(in, line)) {
@@ -171,7 +180,8 @@ Response Request(const std::string& server, const char* method, const std::strin
         nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES, url.secure ? WINHTTP_FLAG_SECURE : 0) : nullptr;
     std::wstring headers = std::wstring(L"Content-Type: ") + type + L"\r\n";
     if (!token.empty()) headers += L"Authorization: Bearer " + Wide(token, CP_UTF8) + L"\r\n";
-    if (request && WinHttpSendRequest(request, headers.c_str(), static_cast<DWORD>(-1), const_cast<char*>(body.data()),
+    DWORD policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+    if (request && WinHttpSetOption(request, WINHTTP_OPTION_REDIRECT_POLICY, &policy, sizeof policy) && WinHttpSendRequest(request, headers.c_str(), static_cast<DWORD>(-1), const_cast<char*>(body.data()),
             static_cast<DWORD>(body.size()), static_cast<DWORD>(body.size()), 0) && WinHttpReceiveResponse(request, nullptr)) {
         DWORD status = 0, size = sizeof status;
         WinHttpQueryHeaders(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr, &status, &size, nullptr);
@@ -231,38 +241,14 @@ struct Reader {
 
 // The connection is the worker's; other threads only send on it or shut it down.
 std::mutex sendMutex;
-SOCKET relay = INVALID_SOCKET;  // guarded by sendMutex
+std::shared_ptr<hp_relay::Stream> relay;  // guarded by sendMutex
 
 bool Post(Frame& frame) {
     const auto bytes = frame.Finish();
     std::lock_guard<std::mutex> lock(sendMutex);
-    if (relay == INVALID_SOCKET) return false;
-    for (size_t done = 0; done < bytes.size();) {
-        const int n = ::send(relay, reinterpret_cast<const char*>(bytes.data() + done), static_cast<int>(bytes.size() - done), 0);
-        if (n <= 0) return false;
-        done += static_cast<size_t>(n);
-    }
-    return true;
+    return relay && relay->Send(bytes);
 }
-void Drop() { std::lock_guard<std::mutex> lock(sendMutex); if (relay != INVALID_SOCKET) shutdown(relay, SD_BOTH); }
-bool ReadExact(SOCKET s, std::uint8_t* p, size_t n) {
-    while (n) { const int got = ::recv(s, reinterpret_cast<char*>(p), static_cast<int>(n), 0); if (got <= 0) return false; p += got; n -= static_cast<size_t>(got); }
-    return true;
-}
-SOCKET Dial(const std::string& host, int port, std::string& error) {
-    addrinfo hints{}; hints.ai_family = AF_INET; hints.ai_socktype = SOCK_STREAM; hints.ai_protocol = IPPROTO_TCP;
-    addrinfo* found = nullptr;
-    if (getaddrinfo(host.c_str(), std::to_string(port).c_str(), &hints, &found) || !found) { error = "cannot find " + host; return INVALID_SOCKET; }
-    SOCKET s = ::socket(found->ai_family, found->ai_socktype, found->ai_protocol);
-    const bool ok = s != INVALID_SOCKET && ::connect(s, found->ai_addr, static_cast<int>(found->ai_addrlen)) == 0;
-    freeaddrinfo(found);
-    if (!ok) { if (s != INVALID_SOCKET) closesocket(s); error = "cannot reach the game relay on port " + std::to_string(port); return INVALID_SOCKET; }
-    BOOL yes = TRUE; setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&yes), sizeof yes);
-    // The lobby can stay quiet for hours; probe so a dead route is noticed and redialled.
-    tcp_keepalive alive{1, 30000, 5000}; DWORD unused = 0;
-    WSAIoctl(s, SIO_KEEPALIVE_VALS, &alive, sizeof alive, nullptr, 0, &unused, nullptr, nullptr);
-    return s;
-}
+void Drop() { std::lock_guard<std::mutex> lock(sendMutex); if (relay) relay->Stop(); }
 
 // --------------------------------------------------------------- the worker
 void Notify() {
@@ -370,28 +356,28 @@ Ended Session() {
         return Ended::Retry;
     }
     Url url; Crack(settings.server, url);
-    const auto host = Narrow(url.host, CP_UTF8); const int port = static_cast<int>(v["port"].integer());
-    std::string error;
-    const SOCKET s = Dial(host, port, error);
-    if (s == INVALID_SOCKET) { Offline("Cannot reach " + settings.server + ": " + error); return Ended::Retry; }
+    const auto host = Narrow(url.host, CP_UTF8);
+    const int port = url.secure ? url.port : static_cast<int>(v["port"].integer());
+    const auto s = hp_relay::Stream::Dial(host, port, url.secure);
+    if (!s) { Offline("Cannot reach the game relay on " + settings.server); return Ended::Retry; }
     { std::lock_guard<std::mutex> lock(sendMutex); relay = s; }
     // Signed in or out while this connection was being made: start over as the new player.
-    if (identity.load() != signedAs) { std::lock_guard<std::mutex> lock(sendMutex); closesocket(relay); relay = INVALID_SOCKET; return Ended::Now; }
+    if (identity.load() != signedAs) { std::lock_guard<std::mutex> lock(sendMutex); relay.reset(); return Ended::Now; }
     std::string player; { std::lock_guard<std::mutex> lock(mutex); player = name; }
     Frame hello(C_HELLO); hello.u32(ProtocolVersion).blob(settings.token).blob(player);
     Frame watch(C_LOBBY_WATCH);
-    Publish([&](Snapshot& snap) { snap.server = settings.server; snap.relay_host = host; snap.relay_port = port; snap.ticket = settings.token; });
+    Publish([&](Snapshot& snap) { snap.server = settings.server; snap.relay_host = host; snap.relay_port = port; snap.relay_secure = url.secure; snap.ticket = settings.token; });
 
     Ended ended = Ended::Retry; bool firstChat = true, refused = false;
     if (Post(hello) && Post(watch)) {
         std::vector<std::uint8_t> frame;
         for (;;) {
             std::uint8_t header[4];
-            if (!ReadExact(s, header, 4)) break;
+            if (!s->Read(header, 4)) break;
             const std::uint32_t length = header[0] | header[1] << 8 | header[2] << 16 | static_cast<std::uint32_t>(header[3]) << 24;
             if (length < 2 || length > MaxFrame) break;
             frame.resize(length);
-            if (!ReadExact(s, frame.data(), length)) break;
+            if (!s->Read(frame.data(), length)) break;
             const std::uint16_t type = static_cast<std::uint16_t>(frame[0] | frame[1] << 8);
             Reader r{frame, 2};
             if (type == S_LOBBY_STATE || type == S_LOBBY_CHAT) {
@@ -410,7 +396,7 @@ Ended Session() {
             }
         }
     }
-    { std::lock_guard<std::mutex> lock(sendMutex); closesocket(relay); relay = INVALID_SOCKET; }
+    { std::lock_guard<std::mutex> lock(sendMutex); relay.reset(); }
     if (identity.load() != signedAs) return Ended::Now;
     if (refused) { Offline("The server refused this sign-in. Trying again..."); return Ended::Retry; }
     if (ended == Ended::Retry) Offline("Lost the connection to " + settings.server + ". Reconnecting...");

@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Net.Http.Json;
 using System.Net.Sockets;
+using System.Net.WebSockets;
 using System.Text;
 using System.Text.Json;
 using HeroesLobby.Contracts;
@@ -76,6 +77,29 @@ public class RelayLobbyTests
 
     private static FrameWriter Session(FrameWriter w, Guid instance, string name, string password) =>
         w.Guid(instance).Guid(Guid.Empty).U32(0).U32(4).U32(0).Str(name).Str(password).U32(0).U32(0).U32(0).U32(0);
+
+    [Fact]
+    public async Task WebSocketAcceptsFragmentedHeadersAndMultipleRelayFrames()
+    {
+        await using var app = new LobbyFactory();
+        var ticket = await Token(app, "Ann");
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        deadline.CancelAfter(TimeSpan.FromSeconds(10));
+        var cancel = deadline.Token;
+        using var socket = await app.Server.CreateWebSocketClient().ConnectAsync(new Uri("ws://localhost/api/relay/socket"), cancel);
+        byte[] request = [.. new FrameWriter(RelayProtocol.Hello).U32(RelayProtocol.Version).Str(ticket).Str("Ann").Finish(),
+            .. new FrameWriter(RelayProtocol.LobbyWatch).Finish()];
+        await socket.SendAsync(request.AsMemory(0, 2), WebSocketMessageType.Binary, false, cancel);
+        await socket.SendAsync(request.AsMemory(2), WebSocketMessageType.Binary, true, cancel);
+        var reply = new byte[4096];
+        var result = await socket.ReceiveAsync(reply.AsMemory(), cancel);
+        Assert.True(result.EndOfMessage);
+        Assert.Equal(result.Count - 4, BinaryPrimitives.ReadInt32LittleEndian(reply));
+        Assert.Equal(RelayProtocol.LobbyState, BinaryPrimitives.ReadUInt16LittleEndian(reply.AsSpan(4)));
+        var lobby = JsonSerializer.Deserialize(new FrameReader(reply, 6).Blob(), LobbyJsonContext.Default.RelayLobby);
+        Assert.Equal("Ann", lobby!.Player);
+        await socket.CloseOutputAsync(WebSocketCloseStatus.NormalClosure, "", cancel);
+    }
 
     [Fact]
     public async Task Lobby_is_pushed_over_the_relay_connection()

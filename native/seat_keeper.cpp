@@ -24,6 +24,9 @@ std::deque<std::string> notices;   // guarded by mutex
 std::atomic<bool> continuing{false}, ready{false};
 // A HotA the server started to change the day for a seat whose player has left (MergeRun).
 std::atomic<bool> merging{false};
+std::string mergeDate;
+bool mergeLast = false;
+unsigned mergeHumans = 0;
 
 std::wstring Wide(const std::string& s, UINT page) {
     if (s.empty()) return {};
@@ -86,14 +89,26 @@ public:
         const std::string instance = relay["instance"].str();
         if (!relay["active"].truthy() || !relay["sessionOpen"].truthy() || instance.empty() ||
             !game["adventureMapPresent"].truthy() || game["network"].integer() != 1) { sequentialSince = 0; return; }
+        if (gameId != instance) {
+            gameId = instance; sequentialSince = 0; warnedSequential = false;
+            notifiedServer = false; nextReport = 0; capturedDay = -1; capturing = false;
+        }
         // HD switches simultaneous turns on a moment after the map appears.
         if (!game["simultaneousTurns"].truthy()) {
             if (!sequentialSince) sequentialSince = now;
             if (!warnedSequential && now - sequentialSince > 15000) {
-                Notice("Simultaneous turns are off in this game: your seat can no longer be saved for leaving and returning.");
+                Notice("Simultaneous turns have ended. Stay connected and use HotA's multiplayer save before leaving.");
                 warnedSequential = true;
             }
+            if (warnedSequential && !notifiedServer && now >= nextReport && !game["combatActive"].truthy()) {
+                const auto reply = hp_lobby_client::CallAs(hp_relay::GameTicket(), "POST", "/api/relay/games/" + instance + "/live-only");
+                notifiedServer = reply.status == 204 || reply.status == 404;
+                nextReport = now + 30000;
+            }
             return;
+        }
+        if (warnedSequential) {
+            warnedSequential = false; notifiedServer = false; capturedDay = -1; capturing = false;
         }
         sequentialSince = 0;
         const std::string status = p["captureStatus"].str(), manifest = p["lastCaptureManifest"].str();
@@ -132,10 +147,11 @@ public:
     }
 
 private:
-    std::string lastManifest, source = "player";
+    std::string gameId, lastManifest, source = "player";
     long long capturedDay = -1, sentAtCapture = -1, lastSent = -1;
     ULONGLONG lastCapture = 0, lastSentChange = 0, sequentialSince = 0, lastFailureNotice = 0;
-    bool capturing = false, warnedSequential = false;
+    bool capturing = false, warnedSequential = false, notifiedServer = false;
+    ULONGLONG nextReport = 0;
     // The capture the server last stored from this process, the base of the next difference.
     std::string uploaded, uploadedGame;
     bool differences = true;
@@ -153,9 +169,10 @@ private:
                     L"application/octet-stream", 64 * 1024, 120);
                 if (reply.status == 200) { how = ", sent as a " + std::to_string(frame.size()) + "-byte difference"; return reply; }
                 // 404: a server from before differences. 412: it has another capture. 400: it could not
-                // rebuild this one. The whole capture goes instead; other refusals stand.
+                // rebuild this one. 413: older servers capped differences at 16 KiB.
+                // The whole capture goes instead; other refusals stand.
                 if (reply.status == 404) differences = false;
-                else if (reply.status != 412 && reply.status != 400) return reply;
+                else if (reply.status != 412 && reply.status != 400 && reply.status != 413) return reply;
                 Log("The server took no difference (" + std::to_string(reply.status) + "); sending the whole capture");
             }
         }
@@ -318,6 +335,28 @@ void Prepare(const std::string& id) {
     if (!ok || magic != 0x314B5048 || color > 7 || image.empty() || !Plain(session) || !Plain(seat) || map.find_first_of("\\/:\r\n") != std::string::npos) {
         fail("Cannot continue: the server sent an unreadable seat."); return;
     }
+    if (merging) {
+        if (image.size() < 28 || image.compare(0, 4, "HPR1") != 0) { fail("Invalid merger image."); return; }
+        size_t cursor = 12;
+        const auto day = U32(image, cursor, ok), week = U32(image, cursor, ok), month = U32(image, cursor, ok);
+        const auto kind = U32(image, cursor, ok);
+        // Use the chain saved at End Turn, before the engine can reset it. Both middle
+        // and last seats have role 1. Only the last participant has no successor.
+        for (unsigned i = 0; i < 4; ++i) {
+            const auto length = U32(image, cursor, ok);
+            if (!ok || length > image.size() - cursor) { fail("Invalid merger image."); return; }
+            cursor += length;
+        }
+        const auto st = Blob(image, cursor, ok);
+        const auto row = 0x50 + color * 6;
+        if (!ok || kind != 1 || st.size() != 156 || !st[row + 3] || !st[row + 1]) {
+            fail("The seat has no completed simultaneous turn."); return;
+        }
+        mergeLast = static_cast<unsigned char>(st[row + 5]) == 255;
+        for (unsigned c = 0; c < 8; ++c)
+            if (st[0x50 + 6 * c + 3]) mergeHumans |= 1u << c;
+        mergeDate = std::to_string(month) + "/" + std::to_string(week) + "/" + std::to_string(day);
+    }
     std::string reason;
     const auto scaffold = ScaffoldMap(folder, map, image, reason);
     if (scaffold.empty()) { fail("Cannot continue: " + reason); return; }
@@ -332,7 +371,8 @@ void Prepare(const std::string& id) {
     std::string ini = "host=" + snapshot.relay_host + "\r\nport=" + std::to_string(snapshot.relay_port) + "\r\nticket=" + snapshot.ticket +
         "\r\nname=" + snapshot.player + "\r\nrejoin=" + session + "\r\nseat=" + seat + "\r\nfrom=" + std::to_string(from) + "\r\n";
     char seatText[16]; std::snprintf(seatText, sizeof seatText, "%08x", seatId);
-    ini += std::string("seatid=") + seatText + "\r\n";
+    if (snapshot.relay_secure) ini += "secure=1\r\n";
+    ini += std::string("seatid=") + seatText + "\r\nonly=" + id + "\r\n";
     if (sent != 0xFFFFFFFFu) ini += "sent=" + std::to_string(sent) + "\r\n";
     if (deferredCount) ini += "deferred=HeroesPost." + std::to_string(GetCurrentProcessId()) + ".deferred.bin\r\n";
     ini += "map=" + scaffold + "\r\ncolor=" + std::to_string(color) + "\r\ngame=" + gameName + "\r\n";
@@ -381,6 +421,7 @@ void ResumeAfterRestart() {
     MoveFileExW(path.c_str(), (path + L".done").c_str(), MOVEFILE_REPLACE_EXISTING);
     if (!read || config.rejoin_seat.empty() || map.empty() || color < 0 || color > 7) { Fail("The prepared seat is incomplete (" + error + ")."); return; }
     config.log_path = folder + L"\\HeroesPost.relay.log";
+    config.merger = merging.load();
 
     const auto deadline = [](ULONGLONG ms) { return GetTickCount64() + ms; };
     auto until = deadline(60000);
@@ -448,23 +489,14 @@ void ResumeAfterRestart() {
 }
 
 // ------------------------------------------------------------ merger
-// A HotA the server started with HEROESPOST_MERGE=<game id> and a sign-in of the seat's player
+// A HotA the server started in standby mode and assigned a single game and seat
 // (HEROES_POST_PROFILE): it takes the seat as Continue would, lets the engine work through what
 // the relay replays (the merge of the predecessor's turn, the AI turns and the new day), saves the
 // seat as the merger's and exits. Nobody plays in it; the player resumes from the saved seat.
-void MergeRun(const std::string& id) {
+void MergeRun(std::string id) {
     merging = true;
-    Log("Merger: taking a seat in game " + id);
     const auto quit = [](int code, const std::string& text) { Log("Merger: " + text); hp_relay::Deactivate(); Sleep(500); TerminateProcess(GetCurrentProcess(), code); };
-    hp_lobby_client::Start(folder, nullptr);
-    hp_lobby_client::Connect("Merger");
-    auto until = GetTickCount64() + 60000;
-    while (!hp_lobby_client::Get().online) {
-        if (GetTickCount64() > until) quit(3, "no connection to the server within a minute: " + hp_lobby_client::Get().status);
-        Sleep(250);
-    }
-    // Nobody is there to skip the intro videos: Escape does, as a player would.
-    until = GetTickCount64() + 120000;
+    auto until = GetTickCount64() + 120000;
     for (ULONGLONG lastEscape = 0; !Run("probe")["nativeMenuReady"].truthy(); Sleep(250)) {
         if (GetTickCount64() > until) quit(3, "the main menu did not appear within two minutes");
         if (GetTickCount64() - lastEscape < 1500) continue;
@@ -475,34 +507,70 @@ void MergeRun(const std::string& id) {
         }
         lastEscape = GetTickCount64();
     }
+    std::string combatMode;
+    if (id == "standby") {
+        wchar_t directory[MAX_PATH]{};
+        const auto size = GetEnvironmentVariableW(L"HEROES_POST_PROFILE", directory, MAX_PATH);
+        if (!size || size >= MAX_PATH) quit(3, "no worker directory");
+        const std::wstring prefix = std::wstring(directory) + L"\\";
+        if (!WriteFileBytes(prefix + L"ready", "1", 1)) quit(3, "cannot signal readiness");
+        Log("Merger: ready");
+        const auto expiry = GetTickCount64() + 3600000;
+        while (GetFileAttributesW((prefix + L"job").c_str()) == INVALID_FILE_ATTRIBUTES) {
+            if (GetTickCount64() > expiry) quit(0, "standby expired");
+            Sleep(100);
+        }
+        std::ifstream job(prefix + L"job");
+        if (!std::getline(job, id) || id.size() != 36 || id.find_first_not_of("0123456789abcdef-") != std::string::npos)
+            quit(3, "invalid worker assignment");
+        std::getline(job, combatMode);
+    }
+    Log("Merger: taking a seat in game " + id);
+    hp_lobby_client::Start(folder, nullptr);
+    hp_lobby_client::Connect("Merger");
+    until = GetTickCount64() + 60000;
+    while (!hp_lobby_client::Get().online) {
+        if (GetTickCount64() > until) quit(3, "no connection to the server within a minute: " + hp_lobby_client::Get().status);
+        Sleep(100);
+    }
     Prepare(id);
     if (!ready) quit(3, hp_lobby_client::Get().status);
     // Prepare wrote the handoff under this process's tag; ResumeAfterRestart finds it there.
     SetEnvironmentVariableW(L"HEROESPOST_CONTINUE", std::to_wstring(GetCurrentProcessId()).c_str());
+    const auto worldsBefore = hp_relay::WorldsSent();
     ResumeAfterRestart();   // a failure ends the process (Fail)
     // The engine now works through the replay on its own. Dialogs on the way (a new week, an
     // event) are accepted as a player would. Its part is done once it has sent a world on: the
     // predecessor's turn merged into this seat's, or the new day. Leaving right then keeps a new
     // day sent back by the last seat out of this one, whose player replays it on returning.
     const auto started = GetTickCount64();
-    const auto worldsBefore = hp_relay::WorldsSent();
-    ULONGLONG quietSince = 0, lastEnter = 0; long long lastSent = -1; std::string firstDate, lastDate, instance;
-    bool sentWorld = false, done = false, current = false, last = false;
+    ULONGLONG quietSince = 0, lastEnter = 0; long long lastSent = -1; std::string firstDate = mergeDate, lastDate, instance;
+    bool sentWorld = false, done = false, current = false;
+    const bool last = mergeLast;
+    // Some HD battles open the tactics screen even with Quick Combat enabled.
+    // Only an explicitly assigned AI defence may use HotA's Auto Combat button.
+    const bool defend = combatMode == "defend";
+    const bool allowAuto = defend || (last && combatMode == "ai");
+    bool fought = false, startedFight = false, autoConfirmed = false;
+    ULONGLONG nextAction = 0, requestAt = 0;
+    const auto press = [](unsigned key) {
+        HWND window = nullptr;
+        if (!hp::Read(0x699650, window) || !window) return;
+        const auto code = (MapVirtualKeyW(key, MAPVK_VK_TO_VSC) << 16) | 1u;
+        PostMessageW(window, WM_KEYDOWN, key, code);
+        PostMessageW(window, WM_KEYUP, key, static_cast<LPARAM>(0xC0000000u | code));
+    };
     // Dialogs on the way (a new week, an event) are accepted as a player would. True while one was up.
     const auto acceptDialog = [&](const hp_json::Value& p, ULONGLONG now) {
         if (p["nativePhase"]["modalDepth"].integer() <= 0 || p["game"]["combatActive"].truthy()) return false;
-        if (now - lastEnter > 1500) {
-            HWND window = nullptr;
-            if (hp::Read(0x699650, window) && window) {
-                PostMessageW(window, WM_KEYDOWN, VK_RETURN, 0x001C0001);
-                PostMessageW(window, WM_KEYUP, VK_RETURN, static_cast<LPARAM>(0xC01C0001u));
-            }
-            lastEnter = now; Log("Merger: accepted a dialog");
+        if (now - lastEnter > 750) {
+            press(VK_RETURN);
+            lastEnter = now;
         }
         return true;
     };
     for (;;) {
-        Sleep(500);
+        Sleep(150);
         const auto p = Run("probe");
         if (!p["ok"].truthy()) continue;
         const auto& relay = p["relay"]; const auto& game = p["game"]; const auto& phase = p["nativePhase"];
@@ -513,41 +581,57 @@ void MergeRun(const std::string& id) {
         const auto& d = game["date"];
         const auto date = std::to_string(d["month"].integer()) + "/" + std::to_string(d["week"].integer()) + "/" + std::to_string(d["day"].integer());
         if (date != lastDate) { Log("Merger: day " + date); lastDate = date; quietSince = 0; if (firstDate.empty()) firstDate = date; }
+        if (game["combatActive"].truthy()) {
+            quietSince = 0;
+            const auto active = game["currentColor"].integer();
+            if (!allowAuto || !game["simultaneousTurns"].truthy() || active < 0 || active >= 8 ||
+                (mergeHumans & (1u << active)) || hp_relay::CatchingUp()) continue;
+            if (now < nextAction) continue;
+            if (!fought) Log("Merger: defending against an AI attack");
+            fought = true;
+            if (phase["modalDepth"].integer() > 0) {
+                // The tactics introduction, Auto Combat confirmation, or battle result.
+                if (requestAt && now - requestAt < 2000) autoConfirmed = true;
+                press(VK_RETURN);
+            } else if (!startedFight) {
+                press(VK_RETURN); // finish the optional tactics phase
+                startedFight = true;
+            } else if (!autoConfirmed && (!requestAt || now - requestAt > 2500)) {
+                press('A');
+                requestAt = now;
+            }
+            nextAction = now + 600;
+            continue;
+        }
+        startedFight = autoConfirmed = false;
+        requestAt = 0;
         if (acceptDialog(p, now)) { quietSince = 0; continue; }
         const long long sent = relay["sent"].integer();
         sentWorld = hp_relay::WorldsSent() > worldsBefore;
         const auto local = game["localColor"].integer();
         done = local >= 0 && local < 8 && phase["participants"][static_cast<size_t>(local)][1].integer() == 1;
-        // HD's table: ack, done, role, participates, predecessor, successor; role 1 is the chain's last, who runs the AI and the new day.
-        last = local >= 0 && local < 8 && phase["participants"][static_cast<size_t>(local)][2].integer() == 1;
         current = game["currentColor"].integer() == local;
         if (sent != lastSent || hp_relay::CatchingUp() || game["combatActive"].truthy()) { lastSent = sent; quietSince = 0; continue; }
         if (!quietSince) quietSince = now;
-        if (now - quietSince >= (sentWorld ? 3000 : 20000)) break;
+        // Only stop early on positive evidence. A quiet client may still be waiting for a world.
+        // A defending player also needs a fresh save. Replaying its decisions on
+        // Continue would fight the same battle again.
+        if ((defend || fought) && lastDate == firstDate) continue;
+        if (now - quietSince >= ((sentWorld && !last) || lastDate != firstDate ? 1000 : 20000)) break;
     }
     const bool newDay = lastDate != firstDate;
     Log("Merger: settled at day " + lastDate + (sentWorld ? ", a world sent" : ", no world sent") + (done ? ", the seat still done" : "") +
         (last ? ", the chain's last" : "") + " (" + std::to_string(lastSent) + " messages sent)");
-    // Its part, by what happened:
-    // - still done, a world sent: the predecessor's turn merged and passed on; the End Turn capture stands.
-    // - a new day, no world sent: the new day taken in, and the day's start announced to the others (the
-    //   first player's announcement sets the others' day). No capture: the player's own HotA replays
-    //   the day on returning.
-    // - a new day, a world sent: the day changed here, the AI turns ran, the others have the new day. This
-    //   seat cannot replay that (the AI would roll again), so it is captured: once the first player's
-    //   announcement has set the day here too (current player and HD's day), as it is live or through
-    //   its own merger.
-    // (The seat's own done flag outlasts the new day until its player acts, so it says nothing then.)
-    if (newDay && !sentWorld) quit(0, "done: the seat took the new day and announced it; the seat keeps its End Turn capture");
-    // Not the last: its world went on, and the new day came back from the last while it was still here.
-    if (newDay && !last) quit(0, "done: the seat passed its world on and took the new day; the seat keeps its End Turn capture");
-    if (done) {
-        if (sentWorld) quit(0, "done: the seat keeps its End Turn capture; its world went on");
-        quit(4, "nothing to do: the seat is still done and sent no world");
-    }
-    if (!newDay) quit(4, "nothing to do: the seat is not done and the day did not change");
+    // An intermediate seat clears its done flag while forwarding the world. The first
+    // seat may also have taken the new day and announced it. Both keep their own saves.
+    if (!last && !defend && !fought && (sentWorld || newDay)) quit(0, "done: forwarded the turn or announced the new day");
+    if (!newDay || (last && !sentWorld)) quit(4, "no completed handoff or day change");
+    // Save the AI engine and any defender after the first player's
+    // announcement sets the date and returns control to this player.
     const auto waitUntil = GetTickCount64() + 8 * 60000;
-    for (ULONGLONG lastNote = 0; !current;) {
+    // The first colour can still have yesterday's done bit when currentColor
+    // returns to it, especially after a battle. Never arm a save in that window.
+    for (ULONGLONG lastNote = 0; !current || done;) {
         Sleep(500);
         const auto p = Run("probe");
         if (!p["ok"].truthy()) continue;
@@ -555,15 +639,20 @@ void MergeRun(const std::string& id) {
         if (!p["relay"]["sessionOpen"].truthy()) quit(3, "the game connection was lost");
         if (now > waitUntil) quit(3, "the first player's announcement of the day did not come within eight minutes; the seat is not captured");
         if (acceptDialog(p, now)) continue;
-        current = p["game"]["currentColor"].integer() == p["game"]["localColor"].integer();
-        if (!current && now - lastNote > 15000) { Log("Merger: waiting for the first player to announce the day"); lastNote = now; }
+        const auto local = p["game"]["localColor"].integer();
+        current = local >= 0 && local < 8 && p["game"]["currentColor"].integer() == local;
+        done = !current || p["nativePhase"]["participants"][static_cast<size_t>(local)][1].integer() != 0;
+        if (done && now - lastNote > 15000) { Log("Merger: waiting for the new turn to open"); lastNote = now; }
     }
-    Sleep(2000);
+    Sleep(500);
     if (!Ok("capture_current_branch")) quit(3, "the seat could not be captured");
     until = GetTickCount64() + 60000; std::string manifest;
     for (ULONGLONG lastReport = 0; manifest.empty();) {
         Sleep(250);
         const auto p = Run("probe"); const auto status = p["captureStatus"].str();
+        // Opening the day can enqueue a dialogue after currentColor has changed.
+        // A pending capture cannot reach its boundary until that dialogue closes.
+        if (status != "written") acceptDialog(p, GetTickCount64());
         if (status == "written") manifest = p["lastCaptureManifest"].str();
         else if (status == "failed") quit(3, "the seat could not be captured: " + p["captureError"].str());
         if (GetTickCount64() - lastReport > 5000) {
@@ -572,7 +661,7 @@ void MergeRun(const std::string& id) {
             Log("Merger: capture " + status + " " + p["captureError"].str() + "; modal " + std::to_string(p["nativePhase"]["modalDepth"].integer()) +
                 ", turn depth " + std::to_string(t["turnDepth"].integer()) + ", loads " + std::to_string(t["loadCalls"].integer()) + "/" + std::to_string(t["loadReturns"].integer()) +
                 ", current " + std::to_string(g["currentColor"].integer()) + ", local " + std::to_string(g["localColor"].integer()) +
-                ", done " + std::to_string(p["nativePhase"]["participants"][static_cast<size_t>(std::max(0LL, g["localColor"].integer()))][1].integer()));
+                ", done " + std::to_string(p["nativePhase"]["participants"][static_cast<size_t>(std::clamp(g["localColor"].integer(), 0LL, 7LL))][1].integer()));
             lastReport = GetTickCount64();
         }
         if (GetTickCount64() > until) quit(3, "the capture did not finish");

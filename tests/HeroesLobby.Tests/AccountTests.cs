@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using HeroesLobby.Contracts;
+using HeroesLobby.Server;
 using Microsoft.Data.Sqlite;
 using Xunit;
 
@@ -20,6 +21,45 @@ public class AccountTests
     {
         response.EnsureSuccessStatusCode();
         return (await response.Content.ReadFromJsonAsync<PlayerCredentials>(Cancel))!;
+    }
+
+    [Fact]
+    public async Task Recovery_is_single_use_and_keeps_the_player_and_games()
+    {
+        await using var app = new LobbyFactory();
+        using var client = app.CreateClient();
+        var credentials = new AccountRequest("Gelu", "old password");
+        var first = await Credentials(await client.PostAsJsonAsync("/api/account", credentials, Cancel));
+        using var signed = Signed(app, first.Token);
+        using var game = await signed.PostAsJsonAsync("/api/games", new CreateGame("Long game", "Map", 2, null), Cancel);
+        game.EnsureSuccessStatusCode();
+        async Task<string> Generate()
+        {
+            using var issued = await client.PostAsJsonAsync("/api/account/recovery-code", credentials, Cancel);
+            issued.EnsureSuccessStatusCode();
+            Assert.True(issued.Headers.CacheControl?.NoStore);
+            return (await issued.Content.ReadFromJsonAsync<RecoveryCode>(Cancel))!.Code;
+        }
+        async Task<HttpStatusCode> Recover(string code)
+        {
+            using var response = await client.PostAsJsonAsync("/api/account/recover", new RecoverPassword("Gelu", code, "new password"), Cancel);
+            return response.StatusCode;
+        }
+        var old = await Generate(); var code = await Generate();
+        Assert.Equal(HttpStatusCode.Unauthorized, await Recover(old));
+        var results = await Task.WhenAll(Recover(code), Recover(code));
+        Assert.Single(results, r => r == HttpStatusCode.NoContent);
+        Assert.Single(results, r => r == HttpStatusCode.Unauthorized);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await signed.GetAsync("/api/account", Cancel)).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await client.PostAsJsonAsync("/api/account/sign-in", credentials, Cancel)).StatusCode);
+        var back = await Credentials(await client.PostAsJsonAsync("/api/account/sign-in", new AccountRequest("Gelu", "new password"), Cancel));
+        Assert.Equal(first.Player.Id, back.Player.Id);
+        Assert.Equal(back.Player.Id, (await game.Content.ReadFromJsonAsync<GameInfo>(Cancel))!.HostId);
+        using var latest = Signed(app, back.Token);
+        var change = new ChangePassword("Gelu", "new password", "updated password");
+        Assert.Equal(HttpStatusCode.NoContent, (await client.PostAsJsonAsync("/api/account/change-password", change, Cancel)).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await latest.GetAsync("/api/me", Cancel)).StatusCode);
+        Assert.Equal(HttpStatusCode.Unauthorized, (await client.PostAsJsonAsync("/api/account/change-password", change, Cancel)).StatusCode);
     }
 
     [Fact]

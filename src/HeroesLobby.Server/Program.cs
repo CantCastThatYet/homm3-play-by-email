@@ -15,6 +15,7 @@ builder.Services.AddSingleton<RelayServer>();
 builder.Services.AddHostedService(services => services.GetRequiredService<RelayServer>());
 builder.Services.AddSingleton<RelayCaptures>();
 builder.Services.AddHostedService<MergerService>();
+builder.Services.AddHostedService<RelayRetention>();
 builder.Services.AddSingleton<RelayChat>();
 builder.Services.AddSingleton<RelayLobbyFeed>();
 builder.Services.AddSignalR(options => options.MaximumReceiveMessageSize = 4096);
@@ -34,20 +35,40 @@ var lobbyStore = app.Services.GetRequiredService<LobbyStore>();
 // Relay clients identify themselves with their lobby token.
 app.Services.GetRequiredService<RelayHub>().Authenticate = ticket =>
 {
-    try { var player = lobbyStore.Authenticate("Bearer " + ticket); return new RelayAccount(player.Id, player.DisplayName); }
+    try
+    {
+        var auth = "Bearer " + ticket;
+        if (lobbyStore.MergeFor(auth) is { } job) return new RelayAccount(job.Player.Id, job.Player.DisplayName, job.Game, job.Seat);
+        var player = lobbyStore.Authenticate(auth);
+        return new RelayAccount(player.Id, player.DisplayName);
+    }
     catch (LobbyError) { return null; }
 };
+app.Services.GetRequiredService<RelayHub>().RestoreProgress(app.Services.GetRequiredService<RelayCaptures>());
 // The relay answers for an away seat whose player ended the turn before leaving.
-app.Services.GetRequiredService<RelayHub>().SeatDone = (game, seat) => app.Services.GetRequiredService<RelayCaptures>().Latest(game, seat) is { Kind: "completion" };
+app.Services.GetRequiredService<RelayHub>().SeatDone = app.Services.GetRequiredService<RelayCaptures>().CompletedToday;
 app.Use(async (context, next) =>
 {
-    try { await next(context); }
+    try
+    {
+        if (lobbyStore.MergeFor(context.Request.Headers.Authorization.ToString()) is { } job)
+        {
+            var path = context.Request.Path.Value;
+            var game = $"/api/relay/games/{job.Game}";
+            var allowed = HttpMethods.IsGet(context.Request.Method) && path is "/api/account" or "/api/relay" ||
+                HttpMethods.IsPost(context.Request.Method) && (path == game + "/resume" || path == game + "/captures" || path == game + "/captures/delta");
+            if (!allowed) throw new LobbyError(403, "The merger can only resume and save its assigned seat.");
+        }
+        await next(context);
+    }
     catch (LobbyError error)
     {
         await Results.Problem(statusCode: error.Status, title: "Lobby request failed", detail: error.Message).ExecuteAsync(context);
     }
 });
 app.UseRateLimiter();
+app.UseWebSockets(new WebSocketOptions { KeepAliveInterval = TimeSpan.FromSeconds(20) });
+app.MapGet("/api/relay/socket", (HttpContext context, RelayServer relay) => relay.WebSocketRelay(context));
 app.MapGet("/health", () => Results.Ok(new { status = "ok" }));
 app.MapGet("/api/info", (IConfiguration config) => new ServerInfo(config["Lobby:Name"] ?? "Heroes Post · Community server", Protocol.Version, false, true));
 app.MapPost("/api/players", (RegisterPlayer request, LobbyStore store) => store.Register(request)).RequireRateLimiting("writes");

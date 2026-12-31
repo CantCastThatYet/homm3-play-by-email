@@ -1,6 +1,38 @@
 # Local validation
 
-Current solo-resume integration: **34 C# tests pass**, covering branch authorization, revisions, leases, restart persistence, archive validation, failure fencing and the desktop Resume control. Native tests cover capture, completion, stream import, request validation, ports, departure handling, adventure input gating, known map intro, IPC, world audits, resume parsing, packet journaling and transport rejection.
+## Local relay checks on 2026-12-31
+
+- All 72 .NET 10 Release tests passed. They covered the relay, account recovery and password changes, archiving,
+  worker scheduling, fragmented WebSocket frames, live reconnect and desktop behavior.
+  The native x86 suite passed. The native relay test passed 55 checks over TCP
+  and 55 over secure WebSockets, including reconnect and replay.
+- Two Windows players on Air Supremacy reached day two with Blue away. Blue
+  returned and both reached day three. The Linux Wine image advanced a saved
+  two-player game with neither human online.
+- Three Windows clients on Free for All used HTTPS. Blue and Tan ended and left,
+  Red ended last, and the merger advanced to day two. Red uploaded a 77,377-byte
+  save difference. Both returning players continued and the game ran through
+  day 15. The isolated Linux image also recovered the three-player End Turn
+  snapshot and advanced it to day two with no players online. In the restart
+  test the server recovered the two transfer receipts, suppressed the first
+  player's duplicate world and assigned each of the three seats exactly once.
+- With Auto Combat enabled on a private Windows installation, an AI attacked
+  Red on day 15 after all three players had ended and left. The worker defended,
+  lost the siege, and saved day 16. The last player also saved day 16. After
+  a server restart, a fresh client continued Red with the surviving town,
+  no hero and 52,000 gold. The battle did not recur. Red ended day 16 and the
+  server stored that turn. The full change with combat took about 168 seconds.
+- The PowerShell account helper generated a recovery code, reset the password,
+  changed it again and listed games against a local test account.
+- The local 0.1.7 installer and manual ZIP passed their SHA-256 checks. Both
+  DLLs in the ZIP matched the binaries from the native test run. The ZIP also
+  included the account helper and installation instructions.
+- See [relay limits](docs/relay-transport.md#limits) for remaining coverage.
+  No live server, real accounts, GitHub release or public game files were involved.
+
+## Earlier solo-resume work
+
+At the earlier solo-resume milestone **34 C# tests passed**, covering branch authorization, revisions, leases, restart persistence, archive validation, failure fencing and the desktop Resume control. Native tests cover capture, completion, stream import, request validation, ports, departure handling, adventure input gating, known map intro, IPC, world audits, resume parsing, packet journaling and transport rejection.
 
 The real desktop coordinator and HTTP server started two HotA clients, persisted their initial native checkpoints, closed both clients, disconnected Red and restored Blue alone. Blue's actual End Turn passed the completion audit and automatically published branch revision 2. Red's cold unfinished and completed-turn restores also passed. Date, resources, hero records and human membership were checked against the source checkpoint. Evidence is under `artifacts/solo-lobby-proof/run-v2` and `artifacts/completion-proof/solo-v11` through `solo-v13`.
 

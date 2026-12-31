@@ -154,8 +154,8 @@ BOOL WINAPI OnAddress(REFGUID g, DWORD n, const void* data, void* context) {
 }
 
 int main(int argc, char** argv) {
-    if (argc != 3) { std::printf("usage: Native.RelayTest.exe <host> <port>\n"); return 2; }
-    hp_relay::Config config; config.host = argv[1]; config.port = static_cast<std::uint16_t>(std::atoi(argv[2])); config.name = "relay-test";
+    if (argc != 3 && !(argc == 4 && std::strcmp(argv[3], "--secure") == 0)) { std::printf("usage: Native.RelayTest.exe <host> <port>\n"); return 2; }
+    hp_relay::Config config; config.host = argv[1]; config.port = static_cast<std::uint16_t>(std::atoi(argv[2])); config.name = "relay-test"; config.secure = argc == 4;
 
     void* raw = nullptr;
     hp_relay::CreateLobby(&raw); auto lobby = static_cast<ILobby3*>(raw);

@@ -34,7 +34,7 @@ public sealed record RelayGameInfo(Guid Id, string Name, bool Started, string Se
 /// <summary>One player of a relay game. State: Online (their HotA is connected), or Away (seat kept, since Since).</summary>
 public sealed record RelaySeatInfo(string Name, string State, DateTimeOffset? Since);
 /// <summary>A seat handed back to its player: resume the latest capture and rejoin as this seat.</summary>
-public sealed record RelayClaim(Guid Id, string Session, string Seat, int Color, string Kind, string MapFile);
+public sealed record RelayClaim(Guid Id, string Session, string Seat, int Color, string Kind, string MapFile, uint? SeatId = null);
 /// <summary>A relay game anyone on the server can see. Name and Host are HotA's session name halves (Latin-1 bytes).</summary>
 public sealed record RelayOpenGame(Guid Id, string Name, string Host, bool Started, int Players, int MaxPlayers, bool Password);
 public sealed record RelayChatLine(long Id, string Name, string Text, DateTimeOffset At);

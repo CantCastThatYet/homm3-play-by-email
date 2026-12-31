@@ -25,6 +25,8 @@ struct Config {
     std::vector<std::vector<std::uint8_t>> rejoin_deferred;
     // When set (GUID text), session enumeration reports only this game: the in-game lobby's Join.
     std::string only_instance;
+    bool secure = false;       // use the HTTPS server's WebSocket endpoint
+    bool merger = false;       // server worker with no human commands pending
     std::wstring log_path;     // empty disables logging
 };
 

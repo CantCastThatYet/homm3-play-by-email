@@ -10,6 +10,24 @@ namespace HeroesLobby.Contracts;
 /// </summary>
 public sealed record NativeResumeImage(byte[] Resume, byte[] Deferred, int DeferredCount, long Consumed, long Sent, string MapFile, int Color, string Kind)
 {
+    // An End Turn checkpoint records the participant rows just before the native
+    // call starts forwarding the world. Only the head can need that call replayed.
+    public bool RestartBarrier { get; init; }
+
+    public static bool NeedsBarrier(string kind, int color, ReadOnlySpan<byte> st)
+    {
+        if (kind != "completion" || st.Length != 156 || (uint)color >= 8 ||
+            BitConverter.ToUInt32(st[0x90..]) != color || st[0x50 + color * 6 + 3] != 1) return false;
+        var participants = 0;
+        for (var i = 0x50; i < 0x80; i += 6)
+        {
+            if (st[i + 3] != 1) continue;
+            if (st[i + 1] != 1) return false;
+            participants++;
+        }
+        return participants > 1;
+    }
+
     public const string DefaultMap = "Judgement Day.h3m";
 
     /// <summary>Checks a capture bundle and builds its resume image. Captures with queued messages need a relay rejoin.</summary>
@@ -58,6 +76,9 @@ public sealed record NativeResumeImage(byte[] Resume, byte[] Deferred, int Defer
             deferred.Write(BitConverter.GetBytes(bytes.Length)); deferred.Write(bytes);
         }
         long Number(string name) => manifest.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.Number ? value.GetInt64() : -1;
-        return new(image.ToArray(), deferred.ToArray(), capture.DeferredCount, Number("relay_consumed"), Number("relay_sent"), map, color, capture.Kind);
+        return new(image.ToArray(), deferred.ToArray(), capture.DeferredCount, Number("relay_consumed"), Number("relay_sent"), map, color, capture.Kind)
+        {
+            RestartBarrier = relayRejoin && NeedsBarrier(capture.Kind, color, st)
+        };
     }
 }

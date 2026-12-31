@@ -320,7 +320,8 @@ private:
             const char* icon = g.state == "Playing" ? "playin16.pcx" : g.state == "Away" ? "saved16.pcx" : "new16.pcx";
             PaintIcon(pcx, icon, 10, y + 3);
             pcx->TextDraw(H3SmallFont::Get(), NoBraces(g.name).c_str(), 32, y, 130, RowH, i == mine ? eTextColor::GOLD : eTextColor::REGULAR, eTextAlignment::MIDDLE_LEFT);
-            std::string what = g.state == "Lobby" ? "setting up" : g.state == "Playing" ? "you are in" : "you are away";
+            std::string what = g.state == "Lobby" ? "setting up" : g.state == "Playing" ? "you are in" :
+                g.state == "Merging" ? "changing day" : g.state == "LiveOnly" ? "live play only" : g.date.empty() ? "no save yet" : "you are away";
             if (!g.date.empty()) what = "day " + g.date + ", " + what;
             if (g.started && !g.seats.empty()) {
                 const auto in = std::count_if(g.seats.begin(), g.seats.end(), [](const hp_lobby_client::Seat& s) { return s.state == "Online"; });
@@ -370,7 +371,7 @@ private:
         const auto* m = SelectedMine(); const auto* g = SelectedGame();
         buttons[Create].enabled = snapshot.online;
         buttons[Join].enabled = snapshot.online && g && !g->started;
-        buttons[Continue].enabled = snapshot.online && m && m->started && m->state == "Away" && !hp_keeper::Continuing();
+        buttons[Continue].enabled = snapshot.online && m && m->started && m->state == "Away" && !m->date.empty() && !hp_keeper::Continuing();
         buttons[SignOut].enabled = snapshot.signed_in;
         buttons[ServerButton].enabled = true;
         for (int i = 0; i < ButtonCount; ++i) PaintButton(i, false, false);
@@ -900,6 +901,7 @@ bool Activate(const std::string& only) {
     const auto s = hp_lobby_client::Get();
     if (!s.online || s.relay_host.empty() || !s.relay_port) return false;
     hp_relay::Config config;
+    config.secure = s.relay_secure;
     config.host = s.relay_host; config.port = static_cast<std::uint16_t>(s.relay_port);
     config.ticket = s.ticket; config.name = s.player; config.only_instance = only;
     hp_relay::Activate(config);

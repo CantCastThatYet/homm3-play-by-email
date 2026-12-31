@@ -16,6 +16,8 @@ public sealed record RelayGameRow(RelayGameInfo Game, bool HotaRunning)
     {
         "Lobby" => "Setting up in HotA.",
         "Playing" => "Your HotA is playing this seat.",
+        "Merging" => "The server is changing the day. Continue will be available when it finishes.",
+        "LiveOnly" => "Simultaneous turns ended. Use the game's multiplayer save to return.",
         _ when Game.CaptureKind is null => "You are away, and nothing of your seat is saved yet.",
         _ => "You are away. Continue takes your seat back.",
     };
@@ -154,7 +156,8 @@ public partial class MainWindow : Window
     }
 
     private RelayEndpoint Endpoint() =>
-        new(client!.Address.Host, relayInfo!.Port, profile.Identities[client.Address.AbsoluteUri].Token, client.Player!.DisplayName);
+        new(client!.Address.Host, client.Address.Scheme == "https" ? client.Address.Port : relayInfo!.Port,
+            profile.Identities[client.Address.AbsoluteUri].Token, client.Player!.DisplayName, client.Address.Scheme == "https");
 
     private bool RequireSetup()
     {

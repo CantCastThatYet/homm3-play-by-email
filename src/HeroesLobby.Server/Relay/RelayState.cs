@@ -41,7 +41,7 @@ public sealed class RelayState
             var record = new SavedSession(session.Info.Instance, session.Info.Application, session.Info.Flags, session.Info.MaxPlayers,
                 session.Info.Name, session.Info.Password, session.Info.User, HostSeat(session),
                 session.Entities.Values.Select(e => new SavedEntity(e.Id, e.Group, e.Flags, e.Parent, e.Short, e.Long, e.Data, [.. e.Members], [.. e.Subgroups],
-                    e.Account, e.AwaySince, e.Generation, e.Heard)).ToList());
+                    e.Account, e.AwaySince, e.Generation, e.Heard, e.LiveOnly)).ToList());
             var path = Path.Combine(folder, "session.json");
             var temporary = path + ".pending";
             File.WriteAllBytes(temporary, JsonSerializer.SerializeToUtf8Bytes(record, RelayStateJson.Default.SavedSession));
@@ -126,7 +126,7 @@ public sealed class RelayState
                     {
                         Id = e.Id, Group = e.Group, Owner = new AwaySeat($"away:{e.Short}"), Flags = e.Flags, Parent = e.Parent,
                         Short = e.Short, Long = e.Long, Data = e.Data, Account = e.Account, AwaySince = e.Group ? null : e.AwaySince ?? now,
-                        Generation = e.Generation
+                        Generation = e.Generation, LiveOnly = e.LiveOnly
                     };
                     entity.Members.AddRange(e.Members); entity.Subgroups.AddRange(e.Subgroups);
                     if (!e.Group) ReadLog(Path.Combine(folder, $"{e.Id:x8}.log"), entity);
@@ -169,6 +169,21 @@ public sealed class RelayState
         }
     }
 
+    internal void Archive(Guid game)
+    {
+        if (root is null) return;
+        foreach (var key in logs.Keys.Where(k => k.Item1 == game).ToList())
+        {
+            logs[key].Dispose();
+            logs.Remove(key);
+        }
+        if (Directory.Exists(Folder(game)))
+        {
+            var target = Directory.CreateDirectory(Path.Combine(root, ".archive"));
+            Directory.Move(Folder(game), Path.Combine(target.FullName, game.ToString("N")));
+        }
+    }
+
     public void Close()
     {
         foreach (var log in logs.Values) log.Dispose();
@@ -177,7 +192,7 @@ public sealed class RelayState
 }
 
 public sealed record SavedEntity(uint Id, bool Group, uint Flags, uint Parent, string Short, string Long, byte[] Data, uint[] Members, uint[] Subgroups,
-    string? Account, DateTimeOffset? AwaySince, uint Generation = 0, int? Heard = null);
+    string? Account, DateTimeOffset? AwaySince, uint Generation = 0, int? Heard = null, bool LiveOnly = false);
 public sealed record SavedSession(Guid Instance, Guid Application, uint Flags, uint MaxPlayers, string Name, string Password, uint[] User,
     uint? HostSeat, List<SavedEntity> Entities);
 

@@ -43,6 +43,8 @@ public sealed class RelayEntity
     /// process sends is delivered until it reports CaughtUp, or until this time if it never does.
     /// </summary>
     public bool CatchingUp { get; set; }
+    // The player's engine switched out of simultaneous play. Its old save no longer represents this seat.
+    public bool LiveOnly { get; set; }
     public DateTimeOffset CatchUpUntil { get; set; }
     /// <summary>Lobby player who created this seat; null for clients without a ticket.</summary>
     public string? Account { get; set; }
@@ -71,7 +73,7 @@ public sealed class RelaySession
 /// All state is guarded by one lock; frames are only queued while holding it.
 /// </summary>
 /// <summary>Who a relay client is, from its Hello ticket.</summary>
-public sealed record RelayAccount(string Id, string Name);
+public sealed record RelayAccount(string Id, string Name, Guid? MergeGame = null, uint? MergeSeat = null);
 
 /// <summary>
 /// Heard: how many of the Delivered frames a process of the player's has taken (RelayEntity.Heard).
@@ -79,7 +81,7 @@ public sealed record RelayAccount(string Id, string Name);
 /// engine before the others can go on; DayWaiting: a new day it has not heard (RelayHub.Waiting).
 /// </summary>
 public sealed record RelaySeatView(uint Id, string Name, string? Account, bool Away, DateTimeOffset? AwaySince, int Delivered, int Sent,
-    int Heard = 0, uint Colour = 0, bool MustAct = false, bool DayWaiting = false);
+    int Heard = 0, uint Colour = 0, bool MustAct = false, bool DayWaiting = false, bool LiveOnly = false, bool Merging = false, bool BattleWaiting = false);
 public sealed record RelayGameView(Guid Instance, string Name, bool Started, int LiveClients, IReadOnlyList<RelaySeatView> Seats,
     uint MaxPlayers = 0, bool Password = false);
 
@@ -98,7 +100,7 @@ public sealed class RelayHub
     /// <summary>Resolves a Hello ticket; null for an unknown or missing ticket.</summary>
     public Func<string, RelayAccount?> Authenticate { get; set; } = _ => null;
     /// <summary>Whether the seat's player ended the turn before leaving (its latest capture is an End Turn); set by the host.</summary>
-    public Func<Guid, uint, bool> SeatDone { get; set; } = (_, _) => false;
+    public Func<RelaySession, uint, bool> SeatDone { get; set; } = (_, _) => false;
     private readonly Dictionary<IRelayPeer, RelayAccount> accounts = [];
     private readonly string? journalDirectory;
     private readonly object gate = new();
@@ -128,14 +130,132 @@ public sealed class RelayHub
     // Only started games are kept, and only while they are on the relay.
     private void Save(RelaySession session) { if (session.Started && sessions.Contains(session)) state?.Save(session); }
 
+    // Only the connected player can retire their own simultaneous-turn save. A live
+    // network reconnect uses Resume, which keeps the running engine and needs no save.
+    public void SetLiveOnly(Guid game, string account, bool liveOnly)
+    {
+        lock (gate)
+        {
+            var session = sessions.FirstOrDefault(s => s.Info.Instance == game && s.Started)
+                ?? throw new LobbyError(404, "Unknown started game.");
+            var seat = session.Entities.Values.FirstOrDefault(s => !s.Group && s.Account == account && s.Owner is not AwaySeat && accounts.GetValueOrDefault(s.Owner)?.MergeGame == null)
+                ?? throw new LobbyError(409, "You must be playing this seat.");
+            if (seat.LiveOnly == liveOnly) return;
+            seat.LiveOnly = liveOnly;
+            Save(session);
+            Changed?.Invoke();
+        }
+    }
+
+    public void Archive(Guid game, string hostId, RelayCaptures captures)
+    {
+        lock (gate)
+        {
+            var session = sessions.SingleOrDefault(s => s.Info.Instance == game) ?? throw new LobbyError(404, "Unknown game.");
+            if (!session.Entities.Values.Any(e => !e.Group && e.Owner == session.Host && e.Account == hostId))
+                throw new LobbyError(403, "Only the host can archive a game.");
+            if (!session.Started || session.Peers.Count != 0 || session.Entities.Values.Any(e => !e.Group && e.Owner is not AwaySeat))
+                throw new LobbyError(409, "All players must leave the started game before archiving it.");
+            Retire(session, captures);
+        }
+    }
+
+    public int ArchiveInactive(DateTimeOffset cutoff, RelayCaptures captures)
+    {
+        lock (gate)
+        {
+            var inactive = sessions.Where(s => s.Started && s.Peers.Count == 0 && s.PlayerCount > 0 &&
+                s.Entities.Values.Where(e => !e.Group).All(e => e.Owner is AwaySeat && e.AwaySince <= cutoff)).ToArray();
+            foreach (var s in inactive) Retire(s, captures);
+            return inactive.Length;
+        }
+    }
+
+    private void Retire(RelaySession session, RelayCaptures captures)
+    {
+        var id = session.Info.Instance;
+        captures.Archive(id, () => state?.Archive(id));
+        session.Journal?.Dispose();
+        sessions.Remove(session);
+        logger.LogInformation("Archived inactive game {Id}", id);
+        Changed?.Invoke();
+    }
+
+    // Session metadata is saved on membership changes. A recent capture can be ahead of
+    // the last recorded Heard after a crash, but its own consumed frames are never new work.
+    public void RestoreProgress(RelayCaptures captures)
+    {
+        lock (gate)
+            foreach (var session in sessions)
+                foreach (var seat in session.Entities.Values.Where(e => !e.Group))
+                    if (captures.Latest(session.Info.Instance, seat.Id) is { } save)
+                        seat.Heard = RecoveredHeard(seat, save);
+    }
+
+    public static int RecoveredHeard(RelayEntity seat, RelayCapture save)
+    {
+        var heard = (int)Math.Clamp(save.Consumed, seat.Heard, seat.Delivered.Count);
+        if (save.Kind != "completion" || save.Consumed < 0 || seat.LiveOnly) return heard;
+        // The per-seat log may have reached disk before the session metadata.
+        // Two receipts from a later player prove this turn already reached the
+        // successor. Replay the handoff silently, leaving the AI and day unseen.
+        uint? receivedFrom = null;
+        for (var i = (int)Math.Min(save.Consumed, seat.Delivered.Count); i < seat.Delivered.Count; i++)
+        {
+            var frame = seat.Delivered[i];
+            if (frame.Length < 38) break;
+            var id = BitConverter.ToUInt32(frame, 26);
+            var color = BitConverter.ToUInt32(frame, 18);
+            if (id is GameMessage.BattleStart or GameMessage.CurrentPlayer ||
+                (id == GameMessage.LoadGame && color > seat.Colour)) break;
+            if (color <= seat.Colour || color >= 8) continue;
+            var from = BitConverter.ToUInt32(frame, 6);
+            if (id == GameMessage.LoadReceived) receivedFrom = from;
+            if (id == GameMessage.LoadReceipt && receivedFrom == from) return Math.Max(heard, i + 1);
+        }
+        return heard;
+    }
+
+    public long BarrierReplayStart(Guid game, uint seatId, long consumed)
+    {
+        lock (gate)
+        {
+            var seat = sessions.Find(s => s.Info.Instance == game)?.Entities.GetValueOrDefault(seatId);
+            return seat == null ? consumed : BarrierReplayStart(seat, consumed);
+        }
+    }
+
+    // If the first player ended last, its save already includes every Done but
+    // not the End Turn call's tail. Redeliver the final real Done to enter that
+    // tail. The relay suppresses the repeated handoff up to the usual Heard
+    // boundary. Never rewind across a world, a move or a battle.
+    public static long BarrierReplayStart(RelayEntity seat, long consumed)
+    {
+        if (consumed <= 0 || consumed > seat.Delivered.Count || consumed > seat.Heard) return consumed;
+        for (var i = (int)consumed - 1; i >= 0; i--)
+        {
+            var frame = seat.Delivered[i];
+            if (frame.Length < 38) break;
+            var id = BitConverter.ToUInt32(frame, 26);
+            if (id == 0x8A4) continue; // presence
+            if (id != GameMessage.Simultaneous || frame.Length < 46) break;
+            var code = BitConverter.ToUInt32(frame, 42);
+            if (code == GameMessage.Done && frame.Length == 50 && BitConverter.ToUInt32(frame, 18) > seat.Colour)
+                return i;
+            if (code != 0xD) break;
+        }
+        return consumed;
+    }
+
     public IReadOnlyList<RelayGameView> Games()
     {
         lock (gate)
             return sessions.Select(s => new RelayGameView(s.Info.Instance, s.Info.Name, s.Started, s.Peers.Count,
                 s.Entities.Values.Where(e => !e.Group).Select(e =>
                 {
-                    var (mustAct, dayWaiting) = Waiting(e);
-                    return new RelaySeatView(e.Id, e.Short, e.Account, e.Owner is AwaySeat, e.AwaySince, e.Delivered.Count, e.Sent, e.Heard, e.Colour, mustAct, dayWaiting);
+                    var (mustAct, dayWaiting) = Waiting(e, first: !s.Entities.Values.Any(other => !other.Group && other.Colour < e.Colour));
+                    return new RelaySeatView(e.Id, e.Short, e.Account, e.Owner is AwaySeat, e.AwaySince, e.Delivered.Count, e.Sent, e.Heard, e.Colour, mustAct, dayWaiting, e.LiveOnly, accounts.GetValueOrDefault(e.Owner)?.MergeGame != null,
+                        e.Owner is AwaySeat && AiBattleWaiting(e, s.Entities.Values));
                 }).ToList(),
                 s.Info.MaxPlayers, s.Info.Password.Length > 0)).ToList();
     }
@@ -144,27 +264,55 @@ public sealed class RelayHub
     /// What the frames the seat has not heard ask of it. HD's simultaneous turns move along the
     /// colour chain. MustAct: a world from a lower colour is the predecessor's turn, which this
     /// seat merges and passes on (the last seat runs the AI and the new day on it), and a "done"
-    /// (0x1001) from a higher colour asks this seat, if it is done, to send its own world; the
+    /// (0x1001) from a higher colour asks the first seat to start that chain once done. The
     /// others cannot go on without it. DayWaiting: a world from a higher colour is the new day,
     /// which the player's own HotA takes on its return, AI turns replayed; the first player's
     /// HotA also announces the day to the others, who need that to start theirs.
     /// </summary>
-    public static (bool MustAct, bool DayWaiting) Waiting(RelayEntity seat)
+    public static (bool MustAct, bool DayWaiting) Waiting(RelayEntity seat, bool first = true)
     {
         bool mustAct = false, dayWaiting = false;
         for (var i = Math.Max(0, seat.Heard); i < seat.Delivered.Count; i++)
         {
             var frame = seat.Delivered[i];
             // Deliver frame: u32 length, u16 type, u32 from, u32 to, u32 blob length, then the engine message (sender colour, id at +8, code at +0x18).
-            if (frame.Length < 46) continue;
-            var sender = BitConverter.ToUInt32(frame, 18); var id = BitConverter.ToUInt32(frame, 26); var code = BitConverter.ToUInt32(frame, 42);
-            if (id == GameMessage.LoadGame && sender < seat.Colour) mustAct = true;
-            if (id == GameMessage.Simultaneous && code == GameMessage.Done && sender > seat.Colour) mustAct = true;
-            if (id == GameMessage.LoadGame && sender > seat.Colour) dayWaiting = true;
+            // A worker needs a complete transfer. A periodic rescan can land between
+            // LoadGame and LoadEnd, or a seat may have left mid-transfer.
+            if (frame.Length < 38) continue;
+            var sender = BitConverter.ToUInt32(frame, 18); var id = BitConverter.ToUInt32(frame, 26);
+            if (id == GameMessage.LoadEnd && sender < seat.Colour) mustAct = true;
+            if (first && id == GameMessage.Simultaneous && frame.Length >= 46 && BitConverter.ToUInt32(frame, 42) == GameMessage.Done && sender > seat.Colour) mustAct = true;
+            if (id == GameMessage.LoadEnd && sender > seat.Colour) dayWaiting = true;
         }
         return (mustAct, dayWaiting);
     }
     public static bool MustAct(RelayEntity seat) => Waiting(seat).MustAct;
+
+    // When an AI attacks a human during the day change, only the defender receives
+    // 0x3ed. The last human's engine cannot send the new day until it gets a result.
+    // Require the preceding current-player announcement from that same engine and a
+    // non-human colour. A missing announcement or a human attack is never delegated.
+    public static bool AiBattleWaiting(RelayEntity seat, IEnumerable<RelayEntity> players)
+    {
+        uint? attacker = null, announcer = null;
+        for (var i = Math.Max(0, seat.Heard); i < seat.Delivered.Count; i++)
+        {
+            var frame = seat.Delivered[i];
+            if (frame.Length < 42) continue;
+            var id = BitConverter.ToUInt32(frame, 26);
+            if (id == GameMessage.CurrentPlayer)
+            {
+                attacker = BitConverter.ToUInt32(frame, 38);
+                announcer = BitConverter.ToUInt32(frame, 6);
+            }
+            if (id == GameMessage.LoadEnd) attacker = null;
+            if (id != GameMessage.BattleStart || attacker is not < 8) continue;
+            var sender = BitConverter.ToUInt32(frame, 6);
+            var humans = players.Where(p => !p.Group).ToArray();
+            return sender == announcer && humans.All(p => p.Colour != attacker) && humans.MaxBy(p => p.Colour)?.Id == sender;
+        }
+        return false;
+    }
 
     public void Handle(IRelayPeer peer, byte[] frame)
     {
@@ -242,7 +390,9 @@ public sealed class RelayHub
     private void EnumSessions(IRelayPeer peer, FrameReader r)
     {
         var request = r.U32(); var application = r.Guid();
-        var visible = sessions.Where(s => application == Guid.Empty || s.Info.Application == Guid.Empty || s.Info.Application == application).ToList();
+        var assigned = accounts.GetValueOrDefault(peer)?.MergeGame;
+        var visible = sessions.Where(s => (assigned is null || s.Info.Instance == assigned) &&
+            (application == Guid.Empty || s.Info.Application == Guid.Empty || s.Info.Application == application)).ToList();
         Reply(peer, request, RelayProtocol.Ok, w =>
         {
             w.U32((uint)visible.Count);
@@ -261,6 +411,7 @@ public sealed class RelayHub
         if (!r.Ok) { Reply(peer, request, RelayProtocol.ErrInvalidParams); return; }
         if (membership.ContainsKey(peer)) { Reply(peer, request, RelayProtocol.ErrAccessDenied); return; }
         RelaySession session;
+        if (accounts.GetValueOrDefault(peer)?.MergeGame != null) { Reply(peer, request, RelayProtocol.ErrAccessDenied); return; }
         if (mode == RelayProtocol.OpenCreate)
         {
             session = new() { Info = info with { Instance = info.Instance == Guid.Empty ? Guid.NewGuid() : info.Instance }, Host = peer };
@@ -306,14 +457,19 @@ public sealed class RelayHub
         // Newer clients also name the seat by id: two players may share a name.
         uint? seatId = r.Remaining >= 4 ? r.U32() : null;
         if (membership.ContainsKey(peer)) { Reply(peer, request, RelayProtocol.ErrAccessDenied); return; }
-        var held = sessions.Where(s => s.Started && s.Info.Name.StartsWith(name, StringComparison.Ordinal))
+        // New clients send the exact instance. Names are not unique, and the host seat is always 1.
+        var exact = r.Remaining > 0 ? r.Str() : "";
+        if (!r.Ok || exact.Length > 0 && !Guid.TryParseExact(exact, "D", out _)) { Reply(peer, request, RelayProtocol.ErrInvalidParams); return; }
+        var instance = exact.Length == 0 ? (Guid?)null : Guid.Parse(exact);
+        var held = sessions.Where(s => s.Started && (instance.HasValue ? s.Info.Instance == instance : s.Info.Name.StartsWith(name, StringComparison.Ordinal)))
             .SelectMany(s => s.Entities.Values.Where(e => !e.Group && e.Owner is AwaySeat &&
                 (seatId is { } id ? e.Id == id : string.Equals(e.Short, seat, StringComparison.OrdinalIgnoreCase))).Select(e => (s, e)))
             .ToList();
         if (held.Count != 1) { logger.LogWarning("Relay client {Peer} cannot rejoin {Name} as {Seat}: {Count} held seats match", peer.Label, name, seat, held.Count); Reply(peer, request, RelayProtocol.ErrNoSessions); return; }
         var (session, entity) = held[0];
         var account = accounts.GetValueOrDefault(peer);
-        if (entity.Account is not null && account?.Id != entity.Account)
+        if (entity.LiveOnly || entity.Account is not null && account?.Id != entity.Account ||
+            account?.MergeGame is { } job && (job != session.Info.Instance || account.MergeSeat != entity.Id))
         { logger.LogWarning("Relay client {Peer} ({Account}) may not take seat {Seat}", peer.Label, account?.Name ?? "no account", seat); Reply(peer, request, RelayProtocol.ErrAccessDenied); return; }
         if (sent < entity.Sent)
             logger.LogInformation("Relay client {Peer} resumes seat {Seat} from a capture that had sent {Sent} of the seat's {Total} messages; it will catch up before its messages are delivered", peer.Label, seat, sent, entity.Sent);
@@ -338,7 +494,8 @@ public sealed class RelayHub
         if (session is not { Started: true } || !session.Entities.TryGetValue(id, out var seat) || seat.Group)
         { logger.LogWarning("Relay client {Peer} cannot resume seat {Seat:x8}: no such started game", peer.Label, id); Reply(peer, request, RelayProtocol.ErrNoSessions); return; }
         var account = accounts.GetValueOrDefault(peer);
-        if (seat.Account is not null && account?.Id != seat.Account || generation != seat.Generation)
+        if (seat.Account is not null && account?.Id != seat.Account || generation != seat.Generation ||
+            account?.MergeGame is { } job && (job != instance || account.MergeSeat != id))
         {
             logger.LogWarning("Relay client {Peer} ({Account}) may not resume seat '{Seat}' generation {Generation} (now {Current})", peer.Label, account?.Name ?? "no account", seat.Short, generation, seat.Generation);
             Reply(peer, request, RelayProtocol.ErrAccessDenied); return;
@@ -397,6 +554,7 @@ public sealed class RelayHub
             foreach (var frame in seat.Delivered.Skip(claim.From)) peer.Post(frame);
             return;
         }
+        if (accounts.GetValueOrDefault(peer)?.MergeGame != null) { Reply(peer, request, RelayProtocol.ErrAccessDenied); return; }
         uint id;
         if (!group && (flags & RelayProtocol.PlayerServer) != 0)
         {
@@ -475,6 +633,7 @@ public sealed class RelayHub
         }
         else state?.Sent(session, sender);
         Deliver(session, sender, to, data, message);
+        if (message.Id == GameMessage.Simultaneous && message.Code == GameMessage.Done) Changed?.Invoke();
     }
 
     private void Deliver(RelaySession session, RelayEntity sender, uint to, byte[] data, GameMessage message)
@@ -514,7 +673,8 @@ public sealed class RelayHub
             // A world for an away seat may be the merger's business (MergerService).
             Changed?.Invoke();
         }
-        else if (message.Id == GameMessage.Simultaneous && message.Code == GameMessage.Ready && SeatDone(session.Info.Instance, seat.Id))
+        else if (message.Id == GameMessage.BattleStart) Changed?.Invoke();
+        else if (message.Id == GameMessage.Simultaneous && message.Code == GameMessage.Ready && !seat.LiveOnly && SeatDone(session, seat.Id))
         {
             // HD's simultaneous turns: a player who is done asks the next in the chain whether it is
             // ready for the world (0x1002) and sends it on the answer (0x1003). A seat whose player
@@ -643,7 +803,7 @@ public sealed class AwaySeat(string label) : IRelayPeer
 /// </summary>
 public readonly record struct GameMessage(uint Id, uint Size, uint Sub, uint Code, int Length)
 {
-    public const uint LoadGame = 0x3E8, LoadChunk = 0x3E9, LoadResend = 0x3EA, LoadEnd = 0x3EB, Departure = 0x3F6, CurrentPlayer = 0x3F8,
+    public const uint LoadGame = 0x3E8, LoadChunk = 0x3E9, LoadResend = 0x3EA, LoadEnd = 0x3EB, BattleStart = 0x3ED, Departure = 0x3F6, CurrentPlayer = 0x3F8,
         LoadReceived = 0x438, LoadReceipt = 0x439, Simultaneous = 0x8A2;
     /// <summary>Simultaneous-turn codes: a player is done; it asks the next in the chain whether it is ready for the world; the answer.</summary>
     public const uint Done = 0x1001, Ready = 0x1002, Acknowledged = 0x1003;
@@ -652,15 +812,16 @@ public readonly record struct GameMessage(uint Id, uint Size, uint Sub, uint Cod
         uint At(int offset) => data.Length >= offset + 4 ? BitConverter.ToUInt32(data, offset) : 0;
         return new(At(8), At(12), At(0x14), At(0x18), data.Length);
     }
-    public bool Traced => Id is LoadGame or LoadEnd or LoadResend or Departure or CurrentPlayer or LoadReceipt or Simultaneous;
+    public bool Traced => Id is LoadGame or LoadEnd or LoadResend or BattleStart or Departure or CurrentPlayer or LoadReceipt or Simultaneous;
     public override string ToString() => Id == Simultaneous ? $"0x{Id:x}/{Code:x} ({Length} B)" : $"0x{Id:x} ({Length} B)";
 }
 
 /// <summary>Development journal of every game message in a session, for offline protocol analysis.</summary>
-public sealed class RelayJournal
+public sealed class RelayJournal : IDisposable
 {
     private readonly FileStream file;
     private RelayJournal(FileStream file) => this.file = file;
+    public void Dispose() => file.Dispose();
     public static RelayJournal Open(string directory, RelaySessionInfo info)
     {
         Directory.CreateDirectory(directory);

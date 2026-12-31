@@ -1,6 +1,7 @@
 using System.Buffers.Binary;
 using System.Net;
 using System.Net.Sockets;
+using System.Net.WebSockets;
 using System.Threading.Channels;
 
 namespace HeroesLobby.Server.Relay;
@@ -42,29 +43,57 @@ public sealed class RelayServer(RelayHub hub, RelayLobbyFeed lobby, IConfigurati
 
     private async Task Serve(TcpClient client, CancellationToken stopping)
     {
-        client.NoDelay = true;
-        var peer = new Peer(client.Client.RemoteEndPoint?.ToString() ?? "?");
-        var stream = client.GetStream();
+        using (client)
+        {
+            client.NoDelay = true;
+            var stream = client.GetStream();
+            await Serve(new Peer(client.Client.RemoteEndPoint?.ToString() ?? "?"), stream.ReadExactlyAsync,
+                (bytes, token) => stream.WriteAsync(bytes, token), stopping);
+        }
+    }
+
+    // Keep the wire format identical on both transports. A WebSocket fragment may
+    // split the length header or payload anywhere, just as a TCP read can.
+    public async Task WebSocketRelay(HttpContext context)
+    {
+        if (!context.WebSockets.IsWebSocketRequest) { context.Response.StatusCode = 400; return; }
+        using var socket = await context.WebSockets.AcceptWebSocketAsync();
+        async ValueTask Read(Memory<byte> bytes, CancellationToken token)
+        {
+            while (bytes.Length != 0)
+            {
+                var result = await socket.ReceiveAsync(bytes, token);
+                if (result.MessageType != WebSocketMessageType.Binary) throw new EndOfStreamException();
+                bytes = bytes[result.Count..];
+            }
+        }
+        await Serve(new Peer($"ws/{context.Connection.Id}"), Read,
+            (bytes, token) => socket.SendAsync(bytes, WebSocketMessageType.Binary, true, token), context.RequestAborted);
+    }
+
+    private async Task Serve(Peer peer, Func<Memory<byte>, CancellationToken, ValueTask> read,
+        Func<ReadOnlyMemory<byte>, CancellationToken, ValueTask> send, CancellationToken stopping)
+    {
         var writer = Task.Run(async () =>
         {
-            try { await foreach (var frame in peer.Outbox.Reader.ReadAllAsync(stopping)) await stream.WriteAsync(frame, stopping); }
-            catch (Exception error) when (error is IOException or OperationCanceledException or ObjectDisposedException) { }
+            try { await foreach (var frame in peer.Outbox.Reader.ReadAllAsync(stopping)) await send(frame, stopping); }
+            catch (Exception error) when (error is IOException or WebSocketException or OperationCanceledException or ObjectDisposedException) { }
         }, stopping);
         try
         {
             var header = new byte[4];
             while (!stopping.IsCancellationRequested)
             {
-                await stream.ReadExactlyAsync(header, stopping);
+                await read(header, stopping);
                 var length = BinaryPrimitives.ReadUInt32LittleEndian(header);
                 if (length < 2 || length > RelayProtocol.MaxFrame) break;
                 var frame = new byte[length];
-                await stream.ReadExactlyAsync(frame, stopping);
+                await read(frame, stopping);
                 if (RelayLobbyFeed.Handles(BinaryPrimitives.ReadUInt16LittleEndian(frame))) lobby.Handle(peer, frame);
                 else hub.Handle(peer, frame);
             }
         }
-        catch (Exception error) when (error is IOException or EndOfStreamException or OperationCanceledException or ObjectDisposedException) { }
+        catch (Exception error) when (error is IOException or WebSocketException or OperationCanceledException or ObjectDisposedException) { }
         catch (Exception error) { logger.LogError(error, "Relay client {Peer} failed", peer.Label); }
         finally
         {
@@ -72,7 +101,6 @@ public sealed class RelayServer(RelayHub hub, RelayLobbyFeed lobby, IConfigurati
             hub.Disconnected(peer);
             peer.Outbox.Writer.TryComplete();
             await writer;
-            client.Dispose();
             logger.LogInformation("Relay client {Peer} disconnected", peer.Label);
         }
     }

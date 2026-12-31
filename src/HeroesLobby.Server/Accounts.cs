@@ -106,6 +106,13 @@ public sealed partial class LobbyStore
         try
         {
             using var db = Open(); using var tx = db.BeginTransaction();
+            // A reset may have invalidated this password while verification was running.
+            using var check = db.CreateCommand();
+            check.Transaction = tx;
+            check.CommandText = "SELECT 1 FROM players WHERE id=$id AND password_hash=$hash";
+            check.Parameters.AddWithValue("$id", id!);
+            check.Parameters.AddWithValue("$hash", hash);
+            if (check.ExecuteScalar() is null) throw new LobbyError(401, "Wrong account name or password.");
             var token = AddToken(db, tx, id!);
             tx.Commit();
             return new(new(id!, shown!), token);
@@ -137,33 +144,26 @@ public sealed partial class LobbyStore
         return new(player, command.ExecuteScalar() as string);
     }
 
-    /// <summary>A sign-in for the server's own use of an account: the merger takes a seat as its player. Revoke it afterwards.</summary>
-    public async Task<string> IssueToken(string playerId)
+    // Worker credentials are scoped to one run and never survive a server restart.
+    internal sealed record MergeGrant(PlayerInfo Player, Guid Game, uint Seat);
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, MergeGrant> grants = new();
+
+    internal string BeginMerge(string playerId, Guid game, uint seat)
     {
-        await writeGate.WaitAsync();
-        try
-        {
-            using var db = Open(); using var tx = db.BeginTransaction();
-            var token = AddToken(db, tx, playerId);
-            tx.Commit();
-            return token;
-        }
-        finally { writeGate.Release(); }
+        using var db = Open(); using var query = db.CreateCommand();
+        query.CommandText = "SELECT name FROM players WHERE id=$id";
+        query.Parameters.AddWithValue("$id", playerId);
+        var name = query.ExecuteScalar() as string ?? throw new LobbyError(404, "The seat has no player.");
+        var token = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+        grants[TokenHash(token)] = new(new(playerId, name), game, seat);
+        return token;
     }
 
-    public async Task RevokeToken(string token)
-    {
-        await writeGate.WaitAsync();
-        try
-        {
-            using var db = Open();
-            using var command = db.CreateCommand();
-            command.CommandText = "DELETE FROM tokens WHERE token_hash=$hash";
-            command.Parameters.AddWithValue("$hash", TokenHash(token));
-            command.ExecuteNonQuery();
-        }
-        finally { writeGate.Release(); }
-    }
+    internal MergeGrant? MergeFor(string? authorization) =>
+        authorization is { Length: 71 } && authorization.StartsWith("Bearer ", StringComparison.Ordinal)
+            ? grants.GetValueOrDefault(TokenHash(authorization[7..])) : null;
+
+    internal void EndMerge(string token) => grants.TryRemove(TokenHash(token), out _);
 
     private static string AddToken(SqliteConnection db, SqliteTransaction tx, string playerId)
     {
@@ -184,6 +184,21 @@ public static class AccountEndpoints
         app.MapPost("/api/account", (AccountRequest request, HttpContext context, LobbyStore store) =>
             store.RegisterAccount(request, context.Request.Headers.Authorization.ToString())).RequireRateLimiting("sign-in");
         app.MapPost("/api/account/sign-in", (AccountRequest request, LobbyStore store) => store.SignIn(request)).RequireRateLimiting("sign-in");
+        app.MapPost("/api/account/recovery-code", async (AccountRequest request, HttpContext context, LobbyStore store) =>
+        {
+            context.Response.Headers.CacheControl = "no-store";
+            return await store.NewRecoveryCode(request);
+        }).RequireRateLimiting("sign-in");
+        app.MapPost("/api/account/change-password", async (ChangePassword request, LobbyStore store) =>
+        {
+            await store.ChangePassword(request);
+            return Results.NoContent();
+        }).RequireRateLimiting("sign-in");
+        app.MapPost("/api/account/recover", async (RecoverPassword request, LobbyStore store) =>
+        {
+            await store.RecoverPassword(request);
+            return Results.NoContent();
+        }).RequireRateLimiting("sign-in");
         app.MapPost("/api/account/sign-out", async (HttpContext context, LobbyStore store) =>
         {
             await store.SignOut(context.Request.Headers.Authorization.ToString());

@@ -11,7 +11,7 @@ namespace HeroesLobby.NativeHost;
 public sealed class SeatKeeper(int pid, RelayApi api, Action<string> report)
 {
     /// <summary>Minimum time between captures of a turn in progress.</summary>
-    public TimeSpan ActionInterval { get; init; } = TimeSpan.FromSeconds(20);
+    public TimeSpan ActionInterval { get; init; } = TimeSpan.FromSeconds(3);
 
     public async Task Run(CancellationToken cancellation)
     {
@@ -21,6 +21,8 @@ public sealed class SeatKeeper(int pid, RelayApi api, Action<string> report)
         var lastCapture = DateTimeOffset.MinValue;
         var capturing = false;
         var reportedWait = false;
+        var nextReport = DateTimeOffset.MinValue;
+        Guid? active = null;
         DateTimeOffset? sequentialSince = null;
         while (!cancellation.IsCancellationRequested && Running())
         {
@@ -34,15 +36,35 @@ public sealed class SeatKeeper(int pid, RelayApi api, Action<string> report)
             var game = probe.GetProperty("game");
             if (!Guid.TryParse(relay.GetProperty("instance").GetString(), out var instance) || !relay.GetProperty("sessionOpen").GetBoolean() ||
                 !game.GetProperty("adventureMapPresent").GetBoolean() || game.GetProperty("network").GetInt32() != 1) continue;
+            if (active != instance)
+            {
+                active = instance;
+                capturedDay = null;
+                sequentialSince = null;
+                nextReport = DateTimeOffset.MinValue;
+                capturing = reportedWait = false;
+            }
             // HD switches simultaneous turns on a moment after the map appears.
             if (!game.GetProperty("simultaneousTurns").GetBoolean())
             {
                 sequentialSince ??= DateTimeOffset.UtcNow;
                 if (!reportedWait && DateTimeOffset.UtcNow - sequentialSince > TimeSpan.FromSeconds(15))
-                { report("This game does not use simultaneous turns, so your seat cannot be saved for leaving and returning."); reportedWait = true; }
+                { report("Simultaneous turns have ended. Stay connected and use HotA's multiplayer save before leaving."); reportedWait = true; }
+                if (reportedWait && DateTimeOffset.UtcNow >= nextReport && !game.GetProperty("combatActive").GetBoolean())
+                {
+                    try { await api.ReportLiveOnly(instance, cancellation); nextReport = DateTimeOffset.MaxValue; }
+                    catch (Exception error) when (error is InvalidOperationException or HttpRequestException or IOException)
+                    { nextReport = DateTimeOffset.UtcNow.AddSeconds(30); }
+                }
                 continue;
             }
             sequentialSince = null;
+            if (reportedWait)
+            {
+                reportedWait = capturing = false;
+                capturedDay = null;
+                nextReport = DateTimeOffset.MinValue;
+            }
 
             var status = probe.GetProperty("captureStatus").GetString();
             var manifest = probe.GetProperty("lastCaptureManifest").GetString();
@@ -125,7 +147,7 @@ public static class RelayPlay
         Directory.CreateDirectory(downloads);
         var archive = Path.Combine(downloads, $"{game:N}-{DateTime.UtcNow:yyyyMMddHHmmss}.hpcap");
         await api.DownloadCapture(game, archive, cancellation);
-        relay.WriteRejoin(root, claim.Session, claim.Seat);
+        relay.WriteRejoin(root, claim.Session, claim.Seat, claim.Id, claim.SeatId);
         return await NativeBridge.Resume(root, nativeDirectory, archive, claim.Color, cancellation);
     }
 }

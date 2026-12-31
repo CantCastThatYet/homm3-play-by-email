@@ -2,6 +2,7 @@
 #include <ws2tcpip.h>
 #include <mstcpip.h>
 #include "dplay_relay.hpp"
+#include "relay_stream.hpp"
 #include <algorithm>
 #include <cstddef>
 #include <cstdio>
@@ -370,7 +371,10 @@ public:
         Writer w(rejoin ? C_REJOIN : C_OPEN); w.u32(0);
         if (rejoin) {
             w.str(config.rejoin_session).str(config.rejoin_seat).u32(config.rejoin_from).u32(config.rejoin_sent);
-            if (config.rejoin_seat_id) w.u32(config.rejoin_seat_id);
+            if (config.rejoin_seat_id) {
+                w.u32(config.rejoin_seat_id);
+                if (!config.only_instance.empty()) w.str(config.only_instance);
+            }
         }
         else { w.u32(mode); WriteSession(w, FromDesc(*desc)); }
         std::vector<std::uint8_t> reply; const HRESULT hr = Request(std::move(w), &reply);
@@ -540,7 +544,7 @@ public:
         } else if (!(flags & DPMESSAGEQUEUE_SEND)) return DPERR_INVALIDPARAMS;
         if (count) *count = n; if (bytes) *bytes = total; return DP_OK;
     }
-    void TestDrop() { std::lock_guard<std::mutex> lock(sendMutex); if (socket_ != INVALID_SOCKET) shutdown(socket_, SD_BOTH); }
+    void TestDrop() { std::lock_guard<std::mutex> lock(sendMutex); if (socket_) socket_->Stop(); }
     virtual HRESULT WINAPI CancelMessage(DWORD, DWORD) { return DP_OK; }
     virtual HRESULT WINAPI CancelPriority(DWORD, DWORD, DWORD) { return DP_OK; }
 
@@ -551,7 +555,7 @@ private:
     std::condition_variable replies;
     std::map<std::uint32_t, std::pair<HRESULT, std::vector<std::uint8_t>>> answered;
     std::uint32_t nextRequest = 1;
-    SOCKET socket_ = INVALID_SOCKET;
+    std::shared_ptr<Stream> socket_;
     std::thread reader;
     bool connected = false, lost = false, initialized = false, open = false, host = false;
     SessionInfo session;
@@ -600,10 +604,13 @@ private:
         const ULONGLONG now = GetTickCount64();
         if (!replayDoneAt) {
             if (holdGameMessages.load() || statConsumed.load() < heardEnd.load()) return false;
-            replayDoneAt = now; Log("The restored seat has the frames it had answered; catching up for five seconds");
+            replayDoneAt = now; Log("The restored seat has the frames it had answered");
             return false;
         }
-        if (now - replayDoneAt < 5000) return false;
+        // A worker starting exactly at the heard boundary has no answered frames to replay.
+        // Ordinary players retain the full catch-up delay, including after a reconnect.
+        const auto delay = config.merger && heardEnd.load() == config.rejoin_from ? 500u : 5000u;
+        if (now - replayDoneAt < delay) return false;
         caughtUp = true; return true;
     }
     // Carries where the seat started holding frames back, which tells the relay it did.
@@ -616,19 +623,10 @@ private:
         Log("Caught up with the relay's replay");
     }
     // ---- connection
-    SOCKET Dial() {
-        addrinfo hints{}; hints.ai_family = AF_INET; hints.ai_socktype = SOCK_STREAM; hints.ai_protocol = IPPROTO_TCP;
-        addrinfo* found = nullptr; const std::string port = std::to_string(config.port);
-        if (getaddrinfo(config.host.c_str(), port.c_str(), &hints, &found) || !found) { SetError("relay_host_unresolved"); return INVALID_SOCKET; }
-        SOCKET s = ::socket(found->ai_family, found->ai_socktype, found->ai_protocol);
-        const bool ok = s != INVALID_SOCKET && ::connect(s, found->ai_addr, static_cast<int>(found->ai_addrlen)) == 0;
-        freeaddrinfo(found);
-        if (!ok) { if (s != INVALID_SOCKET) closesocket(s); SetError("relay_unreachable"); return INVALID_SOCKET; }
-        BOOL yes = TRUE; setsockopt(s, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char*>(&yes), sizeof yes);
-        // Players wait at the day barrier for a long time without traffic: probe so a dead route is noticed.
-        tcp_keepalive alive{1, 15000, 3000}; DWORD unused = 0;
-        WSAIoctl(s, SIO_KEEPALIVE_VALS, &alive, sizeof alive, nullptr, 0, &unused, nullptr, nullptr);
-        return s;
+    std::shared_ptr<Stream> Dial() {
+        auto stream = Stream::Dial(config.host, config.port, config.secure);
+        if (!stream) SetError(config.secure ? "secure_relay_unreachable" : "relay_unreachable");
+        return stream;
     }
     bool Connect() {
         {
@@ -639,8 +637,8 @@ private:
         }
         if (reader.joinable()) reader.join();
         if (!wsa) { WSADATA data{}; if (WSAStartup(MAKEWORD(2, 2), &data)) return false; wsa = true; }
-        const SOCKET s = Dial();
-        if (s == INVALID_SOCKET) return false;
+        const auto s = Dial();
+        if (!s) return false;
         { std::lock_guard<std::mutex> lock(sendMutex); socket_ = s; }
         { std::lock_guard<std::mutex> lock(mutex); connected = true; lost = false; }
         statConnected = true;
@@ -652,9 +650,9 @@ private:
     void Shutdown() {
         { std::lock_guard<std::mutex> lock(mutex); closing = true; }
         if (wake) SetEvent(wake);
-        { std::lock_guard<std::mutex> lock(sendMutex); if (socket_ != INVALID_SOCKET) shutdown(socket_, SD_BOTH); }
+        { std::lock_guard<std::mutex> lock(sendMutex); if (socket_) socket_->Stop(); }
         if (reader.joinable()) reader.join();
-        { std::lock_guard<std::mutex> lock(sendMutex); if (socket_ != INVALID_SOCKET) { closesocket(socket_); socket_ = INVALID_SOCKET; } }
+        { std::lock_guard<std::mutex> lock(sendMutex); socket_.reset(); }
         if (wsa) { WSACleanup(); wsa = false; }
         if (wake) { CloseHandle(wake); wake = nullptr; }
         connected = false; statConnected = false; statOpen = false; statReconnecting = false; statCatchingUp = false; --statObjects;
@@ -662,14 +660,7 @@ private:
     static void SetError(const char* text) { std::lock_guard<std::mutex> lock(statusMutex); statusError = text; }
     // Caller holds sendMutex.
     bool SendLocked(const std::vector<std::uint8_t>& frame) {
-        if (socket_ == INVALID_SOCKET) return false;
-        size_t done = 0;
-        while (done < frame.size()) {
-            const int n = ::send(socket_, reinterpret_cast<const char*>(frame.data() + done), static_cast<int>(frame.size() - done), 0);
-            if (n <= 0) return false;
-            done += static_cast<size_t>(n);
-        }
-        return true;
+        return socket_ && socket_->Send(frame);
     }
     bool Post(Writer&& w) {
         auto frame = w.Finish();
@@ -689,10 +680,7 @@ private:
         const HRESULT hr = it->second.first; if (reply) *reply = std::move(it->second.second); answered.erase(it);
         return hr;
     }
-    bool ReadExact(std::uint8_t* p, size_t n) {
-        while (n) { const int got = ::recv(socket_, reinterpret_cast<char*>(p), static_cast<int>(n), 0); if (got <= 0) return false; p += got; n -= static_cast<size_t>(got); }
-        return true;
-    }
+    bool ReadExact(std::uint8_t* p, size_t n) { return socket_ && socket_->Read(p, n); }
     void ReadFrames() {
         for (;;) {
             std::uint8_t head[4];
@@ -721,7 +709,7 @@ private:
             {
                 std::lock_guard<std::mutex> lock(sendMutex);
                 seatLive = false;
-                if (socket_ != INVALID_SOCKET) { closesocket(socket_); socket_ = INVALID_SOCKET; }
+                socket_.reset();
             }
             Log(resume ? "Relay connection lost; reconnecting to keep the seat" : "Relay connection closed");
             if (!resume || !Redial()) { statReconnecting = false; return; }
@@ -739,8 +727,8 @@ private:
                 std::lock_guard<std::mutex> lock(mutex);
                 if (closing || !open || abandoned) return false;
             }
-            const SOCKET s = Dial();
-            if (s == INVALID_SOCKET) { delay = delay * 2 > 10000 ? 10000 : delay * 2; continue; }
+            const auto s = Dial();
+            if (!s) { delay = delay * 2 > 10000 ? 10000 : delay * 2; continue; }
             Writer resume(C_RESUME);
             {
                 std::lock_guard<std::mutex> lock(mutex);
@@ -768,7 +756,7 @@ private:
             Log("The relay refused to give the seat back: " + Hex(static_cast<DWORD>(hr)));
             Enqueue(System(DPSYS_SESSIONLOST, 4));
             std::lock_guard<std::mutex> lock(sendMutex);
-            if (socket_ != INVALID_SOCKET) shutdown(socket_, SD_BOTH);
+            if (socket_) socket_->Stop();
             return;
         }
         const std::uint32_t held = r.u32();
@@ -1133,6 +1121,7 @@ bool ReadConfig(const std::wstring& path, Config& config, std::string* error) {
         const auto key = Trim(line.substr(0, eq)), value = Trim(line.substr(eq + 1));
         if (key == "host") c.host = value;
         else if (key == "port") { try { const auto p = std::stoul(value); if (p && p < 65536) c.port = static_cast<std::uint16_t>(p); } catch (...) {} }
+        else if (key == "secure") c.secure = value == "1";
         else if (key == "ticket") c.ticket = value;
         else if (key == "name") c.name = value;
         else if (key == "rejoin") c.rejoin_session = value;

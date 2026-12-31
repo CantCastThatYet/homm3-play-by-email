@@ -7,7 +7,7 @@ using HeroesLobby.Contracts;
 namespace HeroesLobby.NativeHost;
 
 /// <summary>Where an owned HotA copy's transport connects, and as whom. The ticket is the player's lobby token.</summary>
-public sealed record RelayEndpoint(string Host, int Port, string Ticket, string Name)
+public sealed record RelayEndpoint(string Host, int Port, string Ticket, string Name, bool Secure = false)
 {
     public const string ConfigFile = "HeroesPost.relay.ini";
     // Relay strings are bytes on the wire; HotA's session names contain non-ASCII separators.
@@ -17,14 +17,15 @@ public sealed record RelayEndpoint(string Host, int Port, string Ticket, string 
     public void WritePlay(string root) => Write(root, []);
 
     /// <summary>A resumed client that takes back its held seat in a running game.</summary>
-    public void WriteRejoin(string root, string session, string seat) => Write(root, [$"rejoin={session}", $"seat={seat}"]);
+    public void WriteRejoin(string root, string session, string seat, Guid? game = null, uint? seatId = null) =>
+        Write(root, [$"rejoin={session}", $"seat={seat}", .. game.HasValue && seatId.HasValue ? new[] { $"only={game:D}", $"seatid={seatId:x8}" } : Array.Empty<string>()]);
 
     private void Write(string root, string[] extra)
     {
         foreach (var value in new[] { Host, Ticket, Name }.Concat(extra))
             if (value.Any(c => c is '\r' or '\n')) throw new ArgumentException("Relay settings cannot contain line breaks.");
         File.Delete(Path.Combine(root, "HeroesPost.deferred.bin"));
-        File.WriteAllLines(Path.Combine(root, ConfigFile), [$"host={Host}", $"port={Port}", $"name={Name}", $"ticket={Ticket}", .. extra], Encoding);
+        File.WriteAllLines(Path.Combine(root, ConfigFile), [$"host={Host}", $"port={Port}", $"secure={(Secure ? 1 : 0)}", $"name={Name}", $"ticket={Ticket}", .. extra], Encoding);
     }
 }
 
@@ -77,6 +78,12 @@ public sealed class RelayApi(HttpClient http, string token)
             await Check(response, cancellation);
         }
         finally { File.Delete(bundle); }
+    }
+
+    public async Task ReportLiveOnly(Guid game, CancellationToken cancellation)
+    {
+        using var response = await http.SendAsync(Message(HttpMethod.Post, $"/api/relay/games/{game}/live-only"), cancellation);
+        await Check(response, cancellation);
     }
 
     public async Task<RelayClaim> Claim(Guid game, CancellationToken cancellation)

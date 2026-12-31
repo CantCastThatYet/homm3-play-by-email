@@ -1,10 +1,10 @@
 # package.ps1: the player download. Builds the game patch, then
 #   HeroesPost-Setup-<version>.exe  the installer, carrying both DLLs (native/installer.cpp)
-#   HeroesPost-<version>.zip         the same two files for installing by hand, with a readme
+#   HeroesPost-<version>.zip         the same two files, readme and optional account helper
 #   SHA256SUMS.txt
 # in artifacts/release. Players choose the server in the game.
 [CmdletBinding()]
-param([string]$Version = '', [string]$VcVarsPath = '', [string]$OutputDirectory)
+param([string]$Version = '', [string]$VcVarsPath = '', [string]$OutputDirectory, [switch]$Test)
 $ErrorActionPreference = 'Stop'
 $nativeRoot = $PSScriptRoot
 $workspaceRoot = Split-Path $nativeRoot -Parent
@@ -30,7 +30,7 @@ if (-not $Version) {
 if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "Version must look like 1.2.3: $Version" }
 
 $build = Join-Path $workspaceRoot 'artifacts/native/release-x86'
-& (Join-Path $nativeRoot 'build.ps1') -VcVarsPath $VcVarsPath -OutputDirectory $build | Out-Null
+& (Join-Path $nativeRoot 'build.ps1') -VcVarsPath $VcVarsPath -OutputDirectory $build -Test:$Test | Out-Null
 
 New-Item -ItemType Directory -Force -Path $outputRoot | Out-Null
 $rcText = { param($s) $s.Replace('\', '\\').Replace('"', '""') }
@@ -89,11 +89,11 @@ $cmd = Join-Path $build 'build-installer.cmd'
 if ($LASTEXITCODE -ne 0) { throw "Installer build failed ($LASTEXITCODE)." }
 Remove-Item (Join-Path $outputRoot '*.obj') -ErrorAction SilentlyContinue
 
-# The zip: the two DLLs and the readme (with a BOM, for Notepad).
+# The zip includes both DLLs, the account helper and a readme with a BOM for Notepad.
 $stage = Join-Path $build 'zip'
 Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force -Path $stage | Out-Null
-Copy-Item (Join-Path $build 'version.dll'), (Join-Path $build 'HeroesPost.Native.dll') $stage
+Copy-Item (Join-Path $build 'version.dll'), (Join-Path $build 'HeroesPost.Native.dll'), (Join-Path $nativeRoot 'HeroesPost-Account.ps1') $stage
 $readme = [System.IO.File]::ReadAllText((Join-Path $nativeRoot 'install-readme.txt')).Replace("`r`n", "`n").Replace("`n", "`r`n")
 [System.IO.File]::WriteAllText((Join-Path $stage 'README.txt'), $readme, (New-Object System.Text.UTF8Encoding $true))
 $zip = Join-Path $outputRoot "HeroesPost-$Version.zip"

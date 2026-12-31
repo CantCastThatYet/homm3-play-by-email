@@ -30,6 +30,7 @@ struct Snapshot {
     std::string sign_in_error;      // why the last SignIn failed, empty when it did not
     std::string relay_host, ticket; // where and as whom HotA's DirectPlay connects for Heroes Post games
     int relay_port = 0;
+    bool relay_secure = false;
     std::vector<MyGame> mine;
     std::vector<OpenGame> games;
     std::vector<ChatLine> chat;     // newest last, at most 100 lines

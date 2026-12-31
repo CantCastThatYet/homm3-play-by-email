@@ -1,3 +1,4 @@
+using HeroesLobby.Server;
 using HeroesLobby.Server.Relay;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -255,6 +256,62 @@ public class RelayHubTests
     }
 
     [Fact]
+    public void SequentialPlayRetiresOnlyThatPlayersOldSaveAndAllowsLiveReconnect()
+    {
+        var directory = TemporaryDirectory();
+        try
+        {
+            var state = State(directory);
+            var (hub, red, blue, _, blueId) = StartedAccountGame(state);
+            Assert.Throws<LobbyError>(() => hub.SetLiveOnly(Instance, "other", true));
+            hub.SetLiveOnly(Instance, "blue-id", true);
+            hub.Disconnected(blue);
+            Assert.Throws<LobbyError>(() => hub.SetLiveOnly(Instance, "blue-id", false));
+            hub.Disconnected(red);
+            state.Close();
+
+            var restored = State(directory);
+            var back = AccountHub(restored);
+            var seats = Assert.Single(back.Games()).Seats;
+            Assert.True(seats.Single(s => s.Id == blueId).LiveOnly);
+            Assert.False(seats.Single(s => s.Id != blueId).LiveOnly);
+            var player = new Peer("blue"); Hello(back, player, "blue-token");
+            back.Handle(player, Body(new FrameWriter(RelayProtocol.Rejoin).U32(1).Str("Game").Str("Blue").U32(0).U32(1)));
+            Assert.Equal(RelayProtocol.ErrAccessDenied, player.ReplyResult(1));
+            back.Handle(player, Body(Resume(2, Instance, blueId, 0, 0, 1)));
+            Assert.Equal(RelayProtocol.Ok, player.ReplyResult(2));
+            back.SetLiveOnly(Instance, "blue-id", false);
+            Assert.DoesNotContain(back.Games().Single().Seats, s => s.LiveOnly);
+            restored.Close();
+        }
+        finally { try { Directory.Delete(directory, true); } catch (IOException) { } }
+    }
+
+    [Fact]
+    public void MergerCanOnlyTakeItsAssignedSeatAndDoesNotAppearAsAPlayer()
+    {
+        var (hub, red, blue, _, blueId) = StartedAccountGame();
+        hub.Disconnected(blue);
+        var worker = new Peer("worker");
+        hub.Authenticate = _ => new RelayAccount("blue-id", "Blue", Instance, blueId + 1);
+        Hello(hub, worker, "job");
+        hub.Handle(worker, Body(new FrameWriter(RelayProtocol.Rejoin).U32(1).Str("Game").Str("Blue").U32(0).U32(1)));
+        Assert.Equal(RelayProtocol.ErrAccessDenied, worker.ReplyResult(1));
+        var correct = new Peer("correct");
+        hub.Authenticate = _ => new RelayAccount("blue-id", "Blue", Instance, blueId);
+        Hello(hub, correct, "job");
+        hub.Handle(correct, Body(new FrameWriter(RelayProtocol.Rejoin).U32(2).Str("Game").Str("Blue").U32(0).U32(1)));
+        Assert.Equal(RelayProtocol.Ok, correct.ReplyResult(2));
+        Assert.Equal(blueId, CreatePlayer(hub, correct, 3, RelayProtocol.PlayerServer, "Blue"));
+        var captures = new RelayCaptures(new ConfigurationBuilder().Build(), NullLogger<RelayCaptures>.Instance);
+        var view = Assert.Single(RelayEndpoints.MyGames("blue-id", hub.Games(), captures));
+        Assert.Equal("Merging", view.State);
+        Assert.Equal(1, view.LiveClients);
+        Assert.Equal("Away", view.Seats!.Single(s => s.Name == "Blue").State);
+        hub.Disconnected(correct); hub.Disconnected(red);
+    }
+
+    [Fact]
     public void ResumeIsRefusedToOtherAccountsAndOlderProcesses()
     {
         var (hub, _, blue, _, blueId) = StartedAccountGame();
@@ -275,6 +332,70 @@ public class RelayHubTests
         var stale = new Peer("stale"); Hello(hub, stale, "blue-token");
         hub.Handle(stale, Body(Resume(5, Instance, blueId, 0, 0, 1)));
         Assert.Equal(RelayProtocol.ErrAccessDenied, stale.ReplyResult(5));
+    }
+
+    [Fact]
+    public void ArchiveRequiresTheHostAndAnEmptyGameAndSurvivesRestart()
+    {
+        var directory = TemporaryDirectory();
+        var config = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+            { ["Relay:CaptureDirectory"] = Path.Combine(directory, "captures") }).Build();
+        var captures = new RelayCaptures(config, NullLogger<RelayCaptures>.Instance);
+        var state = State(directory);
+        try
+        {
+            var (hub, red, blue, _, _) = StartedAccountGame(state);
+            var game = Assert.Single(hub.Games()).Instance;
+            var saves = Directory.CreateDirectory(Path.Combine(directory, "captures", game.ToString("N")));
+            File.WriteAllText(Path.Combine(saves.FullName, "test"), "kept");
+            hub.Disconnected(red);
+            Assert.Throws<LobbyError>(() => hub.Archive(game, "red-id", captures));
+            Assert.Equal(0, hub.ArchiveInactive(DateTimeOffset.UtcNow.AddDays(1), captures));
+            hub.Disconnected(blue);
+            Assert.Throws<LobbyError>(() => hub.Archive(game, "blue-id", captures));
+            Assert.Equal(0, hub.ArchiveInactive(DateTimeOffset.UtcNow.AddDays(-1), captures));
+            hub.Archive(game, "red-id", captures);
+            Assert.Empty(hub.Games());
+            Assert.Empty(AccountHub(State(directory)).Games());
+            Assert.True(File.Exists(Path.Combine(directory, ".archive", game.ToString("N"), "session.json")));
+            Assert.Equal("kept", File.ReadAllText(Path.Combine(directory, "captures", ".archive", game.ToString("N"), "test")));
+        }
+        finally { state.Close(); Directory.Delete(directory, true); }
+    }
+
+    [Fact]
+    public void IdleArchiveOnlyMovesGamesWithAllPlayersAway()
+    {
+        var (hub, red, blue, _, _) = StartedAccountGame();
+        var captures = new RelayCaptures(new ConfigurationBuilder().Build(), NullLogger<RelayCaptures>.Instance);
+        hub.Disconnected(blue);
+        Assert.Equal(0, hub.ArchiveInactive(DateTimeOffset.UtcNow.AddDays(1), captures));
+        hub.Disconnected(red);
+        Assert.Equal(1, hub.ArchiveInactive(DateTimeOffset.UtcNow.AddSeconds(1), captures));
+        Assert.Empty(hub.Games());
+    }
+
+    [Fact]
+    public void ExactGameIdDisambiguatesIdenticalSessionNamesAndHostIds()
+    {
+        var (hub, red, _, _, _) = StartedAccountGame();
+        hub.Disconnected(red);
+        var other = Guid.NewGuid();
+        var second = new Peer("red elsewhere"); Hello(hub, second, "red-token");
+        hub.Handle(second, Body(new FrameWriter(RelayProtocol.Open).U32(1).U32(RelayProtocol.OpenCreate)
+            .Guid(other).Guid(Guid.Empty).U32(0).U32(8).U32(0).Str("Game").Str("").U32(0).U32(0).U32(0).U32(0)));
+        var host = CreatePlayer(hub, second, 2, RelayProtocol.PlayerServer, "Red");
+        Send(hub, second, host, 0, Message(GameMessage.LoadGame, host));
+        hub.Disconnected(second);
+        var back = new Peer("back"); Hello(hub, back, "red-token");
+        FrameWriter Claim(uint request) => new FrameWriter(RelayProtocol.Rejoin).U32(request).Str("Game").Str("Red").U32(0).U32(0).U32(host);
+        hub.Handle(back, Body(Claim(5)));
+        Assert.Equal(RelayProtocol.ErrNoSessions, back.ReplyResult(5));
+        hub.Handle(back, Body(Claim(6).Str(other.ToString())));
+        Assert.Equal(RelayProtocol.Ok, back.ReplyResult(6));
+        CreatePlayer(hub, back, 7, RelayProtocol.PlayerServer, "Red");
+        Assert.False(hub.Games().Single(g => g.Instance == other).Seats.Single().Away);
+        Assert.True(hub.Games().Single(g => g.Instance == Instance).Seats.Single(s => s.Id == host).Away);
     }
 
     [Fact]

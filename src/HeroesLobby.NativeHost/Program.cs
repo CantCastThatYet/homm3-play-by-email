@@ -18,7 +18,7 @@ internal static class Program
                 using var http = new HttpClient { BaseAddress = server, Timeout = TimeSpan.FromSeconds(90) };
                 var api = new RelayApi(http, token);
                 var info = await api.Info(cancellation.Token);
-                var relay = new RelayEndpoint(server.Host, info.Port, token, args[4]);
+                var relay = new RelayEndpoint(server.Host, server.Scheme == "https" ? server.Port : info.Port, token, args[4], server.Scheme == "https");
                 var pid = args[0] == "play" ? await RelayPlay.Play(args[1], args[2], relay, cancellation.Token)
                     : await RelayPlay.Continue(args[1], args[2], relay, api, Guid.Parse(args[5]), Path.Combine(args[1], "HeroesPost.downloads"), cancellation.Token);
                 Console.WriteLine($"HotA PID: {pid}");
